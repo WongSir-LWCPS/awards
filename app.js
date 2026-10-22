@@ -653,6 +653,21 @@ function attachStudentNos(awards, year){
 // 是打錯還是名單沒更新，只能列出來讓人自己判斷（與系統一貫「寧缺勿猜」
 // 的保守慣例一致，跟「資料品質檢查」小節的精神相同，差別只在於這裡是
 // 儲存當下就提醒，不用等到之後去設定頁才發現）。
+//
+// 2026-10-22 新增 normalizeNo()（回應「匯入課外活動名單時學號是兩個位，
+// 例如6號會是06，令到新增獎項時使用課外活動名單揀選學生會顯示學號錯誤」）：
+// 學校課外活動系統匯出的名單習慣把座號存成兩位數、補零（例如「06」），但
+// 學生名單的匯入來源沒有這個習慣（存成「6」）——同一個學生、同一個座號，
+// 純粹因為兩邊來源檔案的格式習慣不同，下面原本的字串比對（"06" !== "6"）
+// 就會被誤判成「學號跟名單不同」，彈出不必要的確認視窗。這裡在「整串都是
+// 數字」的情況下去掉前導零再比較（"06" 跟 "6" 都變成 "6"），只影響比較
+// 時的容忍度，不會改動名單或記錄本身儲存的原始字串；萬一座號裡混了非
+// 數字字元（極少見，例如「6A」），維持原字串比較，不冒然處理。
+function normalizeNo(no){
+  no = (no || '').trim();
+  if (!no) return '';
+  return /^[0-9]+$/.test(no) ? String(parseInt(no, 10)) : no;
+}
 function findRosterIssues(awards, year){
   var issues = [];
   var roster = studentRosterForYear(year);
@@ -669,7 +684,7 @@ function findRosterIssues(awards, year){
         reason = '「' + year + '」學年的學生名單中找不到這個名字';
       } else {
         var exact = byName.filter(function(r){
-          return (!cls || (r.class || '').trim() === cls) && (!no || (r.no || '').trim() === no);
+          return (!cls || (r.class || '').trim() === cls) && (!no || normalizeNo(r.no) === normalizeNo(no));
         });
         if (exact.length !== 1){
           if (!cls && !no){
@@ -678,7 +693,7 @@ function findRosterIssues(awards, year){
             reason = '名單中有 ' + byName.length + ' 位學生同名，未填班別／學號，無法判斷是哪一位';
           } else {
             var clsMismatch = cls && !byName.some(function(r){ return (r.class || '').trim() === cls; });
-            var noMismatch = no && !byName.some(function(r){ return (r.no || '').trim() === no; });
+            var noMismatch = no && !byName.some(function(r){ return normalizeNo(r.no) === normalizeNo(no); });
             var parts = [];
             if (clsMismatch) parts.push('班別「' + cls + '」與名單中「' + name + '」的班別（' + uniqueJoin(byName.map(function(r){ return r.class || '（空白）'; })) + '）不同');
             if (noMismatch) parts.push('學號「' + no + '」與名單中的學號不同');
@@ -4334,7 +4349,10 @@ root.addEventListener('click', function(e){
       if (cBlank) cRecipientsList.innerHTML = '';
     }
     var cAddedHtml = cCheckedBoxes.map(function(cb){
-      return recipientRowHTML({ class: cb.dataset.class, no: cb.dataset.no, name: cb.dataset.name }, false);
+      // 2026-10-22：課外活動名單的座號習慣補零存成兩位數（例如「06」），
+      // 這裡改成跟學生名單一致的格式（去掉前導零）寫進得獎人列，避免跟
+      // 學生名單的「6」格式不一致（見 normalizeNo() 的說明）。
+      return recipientRowHTML({ class: cb.dataset.class, no: normalizeNo(cb.dataset.no), name: cb.dataset.name }, false);
     }).join('');
     cRecipientsList.insertAdjacentHTML('beforeend', cAddedHtml);
     var clubSel2 = cAddWrap.querySelector('.club-picker-club');
