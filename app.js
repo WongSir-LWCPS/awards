@@ -1793,11 +1793,8 @@ function renderShell(){
     '<div class="header">' +
       '<div class="header-inner">' +
         '<div class="brand">' +
-          '<img class="brand-logo" src="icon.png" alt="" onerror="this.style.display=\'none\'">' +
-          '<div class="brand-text">' +
-            '<span class="brand-mark">學生獲獎紀錄</span>' +
-            '<span class="brand-name">' + esc(STATE.meta.schoolName || '') + '</span>' +
-          '</div>' +
+          '<span class="brand-mark">學生獲獎紀錄</span>' +
+          '<span class="brand-name">' + esc(STATE.meta.schoolName || '') + '</span>' +
         '</div>' +
         '<nav class="nav-group">' + navHtml + '</nav>' +
         '<div class="header-spacer"></div>' +
@@ -5319,7 +5316,6 @@ function renderGateScreen(innerHtml){
 
 function renderLoadingGate(msg){
   renderGateScreen(
-    '<img src="icon.png" alt="" style="width:52px;height:52px;object-fit:contain;margin:0 auto" onerror="this.style.display=\'none\'">' +
     '<h2 style="margin-bottom:6px">學生獲獎紀錄系統</h2>' +
     '<div class="hint">' + esc(msg || '載入資料中…') + '</div>'
   );
@@ -5328,7 +5324,6 @@ function renderLoadingGate(msg){
 function renderLoginGate(errorMsg){
   var domain = (window.fbApi && window.fbApi.ALLOWED_DOMAIN) || 'lwcps.edu.hk';
   renderGateScreen(
-    '<img src="icon.png" alt="" style="width:52px;height:52px;object-fit:contain;margin:0 auto" onerror="this.style.display=\'none\'">' +
     '<h2 style="margin-bottom:6px">學生獲獎紀錄系統</h2>' +
     '<div class="hint" style="margin-bottom:16px">請使用教師 @' + esc(domain) + ' Google 帳號登入（學生帳號不適用）</div>' +
     (errorMsg ? '<div class="banner banner-warn" style="margin-bottom:12px;text-align:left">' + esc(errorMsg) + '</div>' : '') +
