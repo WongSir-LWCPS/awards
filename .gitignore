@@ -1,0 +1,7 @@
+# 敏感學生個資、一次性搬移工具與後端設定檔，切勿推上公開 GitHub 倉庫
+seed-data.json
+migrate.html
+firestore.rules
+firebase.json
+.firebaserc
+.DS_Store

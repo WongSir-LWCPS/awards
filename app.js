@@ -1,28 +1,36 @@
 (function(){
 'use strict';
 
-// 2026-09-21 GitHub + Firebase 版本：管理員密碼不再寫在這裡（也不需要在前端比對）——
-// 密碼只存在 Firestore 規則裡，attemptLogin() 直接把使用者輸入的密碼交給
-// fbApi.adminLogin() 送去給 Firestore 核對，成功/失敗由那次寫入請求本身決定。
-
 /* ============================================================
    Utilities
    ============================================================ */
-
-function tag(open, name, attrs){
-  // Builds an open or close HTML tag string at runtime. Deliberately
-  // built via concatenation: this source text is re-embedded verbatim
-  // inside a live <script> element, so it must never itself contain the
-  // literal close-tag sequence for "script" or "style" (that would end
-  // the element early when the browser re-parses the page).
-  return '<' + (open ? '' : '/') + name + (open && attrs ? ' ' + attrs : '') + '>';
-}
 
 function esc(s){
   s = (s === null || s === undefined) ? '' : String(s);
   return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 function escAttr(s){ return esc(s).replace(/\n/g,'&#10;'); }
+
+function shortUserLabel(email){
+  var s = String(email || '').trim();
+  if (!s) return '';
+  var at = s.indexOf('@');
+  return at > 0 ? s.slice(0, at) : s;
+}
+
+function formatAuditTime(iso){
+  if (!iso) return '';
+  try{
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return String(iso);
+    var yyyy = d.getFullYear();
+    var mm = String(d.getMonth() + 1).padStart(2, '0');
+    var dd = String(d.getDate()).padStart(2, '0');
+    var hh = String(d.getHours()).padStart(2, '0');
+    var mi = String(d.getMinutes()).padStart(2, '0');
+    return yyyy + '-' + mm + '-' + dd + ' ' + hh + ':' + mi;
+  }catch(e){ return String(iso); }
+}
 
 // 說明圖示：把原本常駐顯示、教學性質的說明文字（欄位用法、匯入格式要求、設定頁各卡片的功能
 // 說明等）收進一個小「!」圖示，點擊才在原地彈出提示框，減少畫面上長期佔位的文字量（2026-09-19
@@ -480,37 +488,56 @@ return STATE;
    UI (per-viewer, never published)
    ============================================================ */
 
+function syncSeqCounters(stateObj){
+  if (!stateObj || !Array.isArray(stateObj.records)) return;
+  var maxRecordSeq = 0, maxAwardSeq = 0;
+  stateObj.records.forEach(function(rec){
+    if (typeof rec.seq === 'number' && rec.seq > maxRecordSeq) maxRecordSeq = rec.seq;
+    (rec.awards || []).forEach(function(a){
+      if (typeof a.seq === 'number' && a.seq > maxAwardSeq) maxAwardSeq = a.seq;
+    });
+  });
+  stateObj.nextSeq = Math.max(stateObj.nextSeq || 1, maxRecordSeq + 1);
+  stateObj.nextAwardSeq = Math.max(stateObj.nextAwardSeq || 1, maxAwardSeq + 1);
+}
+
 var ui = {
   view: (VALID_VIEWS[safeSessionGet('awardsView')] ? safeSessionGet('awardsView') : 'add'),
-  adminMode: safeSessionGet('awardsAdminMode') === '1',
-  // 2026-09-21 Firebase 版本：STATE 這時候還是 null（要等 Firebase 資料回來才有），
-  // 不能在這裡讀 STATE.meta，先留空字串，等 maybeStartApp() 拿到真正資料時
-  // 會設定成正確的值（見檔案最後 Firebase bootstrap 段落）。
+  adminMode: false,
   selectedYear: '',
   editingId: null,
   listSearch: '',
   listSubject: 'all',
-  listMonth: 'all', // 獲獎記錄列表的月份篩選：'all' 或 '01'..'12'
+  listMonth: 'all', // 'all' | 'term1' | 'term2' | '01'..'12'
   listOnlyReview: false,
   listGroupBy: 'subject', // 'subject' | 'student' | 'teacher'
-  listTeacherFilter: '', // 按教師: must pick a teacher from the dropdown before records show
-  listStudentClass: '', // 按學生: class dropdown (must be picked before the name dropdown populates)
-  listStudentName: '', // 按學生: name dropdown, scoped to listStudentClass
+  listTeacherFilter: '',
+  listStudentClass: '',
+  listStudentName: '',
   expandedId: null,
   deleteConfirmId: null,
   saving: false,
   syncOK: null,
-  modal: null, // {type:'login'} | {type:'import', groups:[...], fileName}
+  hasPendingRemoteUpdate: false,
+  modal: null,
   studentSearch: '',
-  rosterYear: null, // defaults to selectedYear when first opened
-  rosterPage: 1, // 學生名單管理表格的分頁頁碼（1-based），見 ROSTER_PAGE_SIZE／renderRosterSection
+  rosterYear: null,
+  rosterPage: 1,
+  rosterSearch: '',
+  rosterClassFilter: '',
   rosterDeleteConfirmId: null,
-  clubRosterYear: null, // defaults to selectedYear when first opened
+  clubRosterYear: null,
   clubRosterDeleteConfirmId: null,
   clubFilterQuery: '',
-  clubRosterSelectedClub: '', // gates the settings-page roster table: empty means
-    // "nothing chosen yet", so hundreds of members across every club aren't all
-    // dumped onto the screen at once (see renderClubRosterTableBody)
+  clubRosterSelectedClub: '',
+  rosterPackStatus: {
+    usingLegacyStudent: false,
+    usingLegacyClub: false,
+    legacyStudentCount: 0,
+    legacyClubCount: 0,
+    studentPackYears: [],
+    clubPackYears: []
+  }
 };
 
 var GATED_VIEWS = { stats:true, settings:true, students:true };
@@ -901,154 +928,132 @@ function showToast(msg, timeout, type){
 }
 
 /* ============================================================
-   Persistence: publish the whole page as the new version
+   Persistence: 精準 Firestore 讀寫與儲存狀態管理
    ============================================================ */
 
-function buildFullHTML(state){
-  var styleSrc = document.getElementById('app-style').textContent;
-  var scriptSrc = document.getElementById('app-script').textContent;
-  var stateJson = JSON.stringify(state).replace(/</g, '\\u003c');
-  var head = [
-    tag(true,'meta','charset="utf-8"'),
-    tag(true,'meta','name="viewport" content="width=device-width, initial-scale=1"'),
-    tag(true,'title') + esc('學生獲獎紀錄系統') + tag(false,'title'),
-    tag(true,'link','rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Serif+HK:wght@500;600;700&family=Noto+Sans+HK:wght@400;500;600;700&display=swap"'),
-    tag(true,'script','src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"') + tag(false,'script'),
-    tag(true,'style','id="app-style"') + styleSrc + tag(false,'style')
-  ].join('\n');
-  var body = [
-    tag(true,'div','id="app-root"'),
-    tag(false,'div'),
-    tag(true,'script','id="state-data" type="application/json"') + stateJson + tag(false,'script'),
-    tag(true,'script','id="app-script"') + scriptSrc + tag(false,'script')
-  ].join('\n');
-  return '<!doctype html>\n' + tag(true,'html','lang="zh-Hant"') + '\n' +
-    tag(true,'head') + '\n' + head + '\n' + tag(false,'head') + '\n' +
-    tag(true,'body') + '\n' + body + '\n' + tag(false,'body') + '\n' +
-    tag(false,'html');
-}
+var lastFailedRetry = null;
 
-/* ============================================================
-   2026-09-21 GitHub + Firebase 版本：儲存機制改用 Firestore
-   ------------------------------------------------------------
-   firestoreMirror 是「目前已知、跟 Firestore 同步的版本」，由 firebase-init.js 的
-   onSnapshot 監聽持續更新（見檔案最後 Firebase bootstrap 段落）；STATE 是畫面實際
-   在讀/寫的那一份，兩者平常是同一份資料，只有在「使用者剛修改完 STATE、還沒存檔」
-   的短暫瞬間會不一樣。
-
-   saveAndPublish() 沿用舊名稱與呼叫方式（全部 29 個呼叫點完全不用改），行為改成：
-   把 STATE 現在的樣子跟 firestoreMirror 比對，只把真的變動過的記錄/名單/設定寫回
-   Firestore（fbApi.commitDiff），success 之後把 firestoreMirror 同步更新成一樣的
-   內容（避免等 onSnapshot 回音時被誤判成又有新差異）。不再需要「儲存後整頁重載」——
-   畫面在呼叫這個函式之前，STATE 已經是新的內容，所以直接視覺上就是最新的；這裡主要
-   是把差異寫回伺服器、讓其他人也看得到。
-   ============================================================ */
-
-var firestoreMirror = null; // {records, studentRosters, clubRosters, settings} — 見 bootstrap 段落
-
-// 2026-09-28 修正（找到「新增/匯入獎項後記錄仍然會消失」真正的根因）：
-// 原本這裡是 `records: s.records`（單純把陣列參照原封不動放進回傳物件，
-// 不是複製一份新的），studentRosters／clubRosters／settings 裡的
-// schoolYears／subjects／teachers 也是同樣的寫法。這代表 `firestoreMirror`
-// 跟 `STATE` 其實共用「同一個」陣列物件，不是各自獨立的兩份快照——
-// `firestoreMirror = stateToMirrorShape(STATE)`（在 mergeCollection／
-// mergeSettings／maybeStartApp 這幾個地方）執行過一次之後，
-// `firestoreMirror.records` 跟 `STATE.records` 就是同一個陣列參照；之後
-// 任何 `STATE.records.push(...)`（新增記錄）都會「同時」也改到
-// `firestoreMirror.records`，因為根本是同一份東西。於是 saveAndPublish()
-// 呼叫 `nextMirror = stateToMirrorShape(STATE)` 拿到的，跟 `firestoreMirror`
-// 永遠是同一個陣列——diffArrayById(firestoreMirror.records,
-// nextMirror.records) 等於拿一份資料跟它自己比較，當然永遠找不到任何差異，
-// `commitDiff` 因此永遠算出 0 個操作（也就是使用者這次截圖看到的「這次
-// 沒有任何欄位變動，不需要寫入 Firestore（noop）」）——新增/編輯/刪除
-// 記錄從來沒有真正被送到 Firestore 過，只是活在瀏覽器目前這份 STATE 的
-// 記憶體裡，畫面上因此看起來「明明存好了」，一旦重新整理視窗、STATE 重新
-// 從 Firestore 真正的資料建立，這些從未真正寫入的變更自然就「消失」了。
-// 這正是本次問題從最初被回報以來、一路排除其他假設（學年篩選、重複監聽器、
-// 離線持久化…）之後，真正被抓到的根本原因；前面幾輪的修正雖然本身也是
-// 真實存在、值得修的小問題，但都不是這次症狀的主因，此檔案不再重複移除。
-// 修正做法：把 records／studentRosters／clubRosters 都用 JSON 深拷貝
-// （這幾份資料本身就是要拿去序列化寫進 Firestore 的純資料，用
-// JSON.parse(JSON.stringify(...)) 深拷貝完全足夠、也最簡單直接），
-// settings 底下的三個陣列也一併用 `.slice()` 淺拷貝成新陣列（內容是
-// 字串，淺拷貝就足夠切斷參照）。這樣 `firestoreMirror` 才會是真正獨立、
-// 「這次呼叫當下」的快照，之後 STATE 不管怎麼變動都不會回頭影響到它，
-// diffArrayById 才能正確比較出「這次真正新增/修改/刪除了什麼」。
-function stateToMirrorShape(s){
-  return {
-    records: JSON.parse(JSON.stringify(s.records)),
-    studentRosters: JSON.parse(JSON.stringify(s.studentRosters)),
-    clubRosters: JSON.parse(JSON.stringify(s.clubRosters)),
-    settings: {
-      schoolName: s.meta.schoolName,
-      currentSchoolYear: s.meta.currentSchoolYear,
-      schoolYears: s.schoolYears.slice(),
-      subjects: s.subjects.slice(),
-      teachers: s.teachers.slice()
-    }
-  };
-}
-
-function saveAndPublish(successMsg){
-  // 2026-09-28 新增診斷紀錄（見 firebase-init.js commitOps 上方的說明——
-  // 這是同一輪診斷的另一半，用來確認 saveAndPublish 本身到底有沒有被呼叫、
-  // 有沒有在這個 guard 就提早返回）。
-  console.log('[awards-sync] saveAndPublish 被呼叫：' + (successMsg || '') + '，目前 STATE.records 共 ' + (STATE && STATE.records ? STATE.records.length : '?') + ' 筆');
-  if (!window.fbApi || !firestoreMirror){
-    console.warn('[awards-sync] saveAndPublish 提早返回，沒有嘗試寫入 Firestore！window.fbApi 是否存在：' + !!window.fbApi + '，firestoreMirror 是否存在：' + !!firestoreMirror);
-    showToast('尚未連接資料庫，變更暫時只存在此頁面（重新整理會遺失）', 5200, 'error');
-    return;
+function setSavingUI(isSaving, text){
+  ui.saving = !!isSaving;
+  var bar = document.getElementById('saving-bar');
+  var barText = document.getElementById('saving-bar-text');
+  if (bar){
+    bar.hidden = !ui.saving;
+    if (barText) barText.textContent = text || '正在儲存至雲端資料庫…';
   }
-  ui.saving = true;
-  render();
-  var nextMirror = stateToMirrorShape(STATE);
-  window.fbApi.commitDiff(firestoreMirror, nextMirror).then(function(){
-    // 2026-09-28 移除了這裡原本的 `firestoreMirror = JSON.parse(JSON.
-    // stringify(nextMirror));`（回應「新增/匯入獎項後記錄仍然會消失」持續
-    // 回報，這是第三道、也是目前判斷最直接命中的修正）。原因：`nextMirror`
-    // 是「呼叫 saveAndPublish 當下那一刻」的快照，跟真正的 Firestore 伺服器
-    // 狀態不是同一份東西——commitDiff() 的 Promise resolve 只代表這次批次
-    // 寫入成功送達，不代表這段期間沒有任何其他來源（即時同步監聽器收到
-    // 別人／別的分頁的變動、甚至只是同一份資料的回音）也在同時改動共用的
-    // `firestoreMirror` 這個變數。原本的寫法會用這份「可能已經過時」的
-    // `nextMirror` 直接覆蓋掉 `firestoreMirror`，如果剛好有其他更新的資料
-    // 在這中間被 mergeCollection／mergeSettings 正確寫入過 `firestoreMirror`，
-    // 這裡會把它蓋回舊版——下一次任何人（含自己）再呼叫 saveAndPublish()，
-    // diffArrayById() 比對到「firestoreMirror 以為存在、但目前 STATE 已經
-    // 不存在」的記錄（其實只是 STATE 尚未來得及被之後那組更新的快照回填），
-    // 就會被誤判成「使用者刪除了它」，送出一個沒有人真正要求的 delete 操作
-    // ——這正是最符合「明明存檔顯示成功、卻在不特定的之後某次操作時悄悄
-    // 消失」這個症狀的機制。修正後 `firestoreMirror` 只由 mergeCollection／
-    // mergeSettings（見檔案最後 Firebase bootstrap 段落）根據即時同步監聽器
-    // 實際收到的 Firestore 資料更新——那才是唯一真正該被信任的「目前
-    // Firestore 上真正有什麼」的來源，而且這次寫入本身很快就會觸發監聽器
-    // 收到回音、自然把 firestoreMirror 更新好，不需要這裡搶著手動覆蓋。
-    console.log('[awards-sync] saveAndPublish 成功：commitDiff 已 resolve');
-    ui.saving = false;
-    ui.syncOK = true;
-    showToast((successMsg || '已儲存') + '（已確認存入資料庫）', 4800, 'success');
-    render();
-  }).catch(function(err){
-    console.error('[awards-sync] saveAndPublish 失敗：commitDiff 被 reject，code=' + (err && err.code) + ' message=' + (err && err.message), err);
-    ui.saving = false;
-    ui.syncOK = false;
-    var code = err && err.code;
-    if (code === 'permission-denied'){
-      showToast('沒有權限完成這個操作（可能是管理員登入已失效，請重新輸入密碼再試一次）', 5200, 'error');
-    } else {
-      showToast('儲存失敗：' + (err && err.message ? err.message : '未知錯誤') + '，請檢查網路連線後重試', 5200, 'error');
-    }
-    render();
+  root.querySelectorAll('[data-save-btn="1"]').forEach(function(btn){
+    btn.disabled = ui.saving;
   });
 }
 
-// 2026-09-28 新增：「新增獎項後，只要重新整理視窗，獎項就會消失」的第二道
-// 防線（第一道是 firebase-init.js 開啟的離線持久化，見該檔案的說明）——
-// 寫入送出去、還沒得到 Firestore 伺服器確認完成（ui.saving 為 true）的這段
-// 期間，如果使用者想整頁重新整理或關閉分頁，瀏覽器會跳出原生的「確定要
-// 離開這個頁面嗎？」提示，擋一下、讓使用者有機會取消，等存檔真的完成
-// （ui.saving 變回 false）再離開，而不是在寫入還沒確定送達前就整頁重來。
-// 大多數瀏覽器基於安全考量不會顯示自訂文字，returnValue 只是相容寫法。
+function getSettingsPayload(){
+  return {
+    schoolName: (STATE.meta && STATE.meta.schoolName) || '學校',
+    currentSchoolYear: (STATE.meta && STATE.meta.currentSchoolYear) || '',
+    schoolYears: (STATE.schoolYears || []).slice(),
+    subjects: (STATE.subjects || []).slice(),
+    teachers: (STATE.teachers || []).slice()
+  };
+}
+
+function runSave(opFn, successMsg, options){
+  options = options || {};
+  if (!window.fbApi){
+    showToast('尚未連接資料庫，變更暫時只存在此頁面（重新整理會遺失）', 5200, 'error');
+    return Promise.resolve(false);
+  }
+  if (ui.saving){
+    showToast('上一筆資料仍在儲存中，請稍候片刻…', 2500);
+    return Promise.resolve(false);
+  }
+  setSavingUI(true, options.savingText || '正在儲存至雲端資料庫…');
+  var retryTask = function(){ return runSave(opFn, successMsg, options); };
+  return Promise.resolve().then(opFn).then(function(res){
+    setSavingUI(false);
+    ui.syncOK = true;
+    lastFailedRetry = null;
+    ui.hasPendingRemoteUpdate = false;
+    var msg = typeof successMsg === 'function' ? successMsg(res) : (successMsg || '已儲存');
+    showToast(msg + '（已存入資料庫）', 4600, 'success');
+    if (options.onSuccess) options.onSuccess(res);
+    if (options.renderAfter !== false) render();
+    return true;
+  }).catch(function(err){
+    console.error('[firebase] 寫入失敗', err);
+    setSavingUI(false);
+    ui.syncOK = false;
+    lastFailedRetry = retryTask;
+    var code = err && err.code;
+    if (code === 'permission-denied'){
+      showToast('沒有權限完成這個操作，請確認您的帳號具有管理員權限或安全規則已發佈。', 5400, 'error');
+    } else {
+      showToast('儲存失敗：' + (err && err.message ? err.message : '未知錯誤') + '，請檢查網路連線後按「重試」', 5400, 'error');
+    }
+    if (options.renderOnError !== false) render();
+    return false;
+  });
+}
+
+function persistRecord(rec, successMsg, options){
+  return runSave(function(){ return window.fbApi.saveRecord(rec); }, successMsg, options);
+}
+
+function persistRecordsBatch(recs, successMsg, options){
+  return runSave(function(){ return window.fbApi.saveRecordsBatch(recs); }, successMsg, options);
+}
+
+function persistDeleteRecord(id, successMsg, options){
+  return runSave(function(){ return window.fbApi.deleteRecord(id); }, successMsg, options);
+}
+
+function persistSettings(successMsg, options){
+  return runSave(function(){ return window.fbApi.saveSettings(getSettingsPayload()); }, successMsg, options);
+}
+
+function persistSettingsAndRecords(recs, successMsg, options){
+  return runSave(function(){
+    return window.fbApi.saveSettings(getSettingsPayload()).then(function(){
+      if (recs && recs.length) return window.fbApi.saveRecordsBatch(recs);
+    });
+  }, successMsg, options);
+}
+
+function persistStudentRosterYear(year, successMsg, options){
+  return runSave(function(){
+    var yearRows = studentRosterForYear(year);
+    return window.fbApi.saveStudentRosterYear(year, yearRows, currentUserEmail).then(function(){
+      if (ui.rosterPackStatus.studentPackYears.indexOf(year) === -1 && yearRows.length){
+        ui.rosterPackStatus.studentPackYears.push(year);
+      }
+      if (!yearRows.length){
+        ui.rosterPackStatus.studentPackYears = ui.rosterPackStatus.studentPackYears.filter(function(y){ return y !== year; });
+      }
+      ui.rosterPackStatus.usingLegacyStudent = false;
+    });
+  }, successMsg, options);
+}
+
+function persistClubRosterYear(year, successMsg, options){
+  return runSave(function(){
+    var yearRows = clubRosterForYear(year);
+    return window.fbApi.saveClubRosterYear(year, yearRows, currentUserEmail).then(function(){
+      if (ui.rosterPackStatus.clubPackYears.indexOf(year) === -1 && yearRows.length){
+        ui.rosterPackStatus.clubPackYears.push(year);
+      }
+      if (!yearRows.length){
+        ui.rosterPackStatus.clubPackYears = ui.rosterPackStatus.clubPackYears.filter(function(y){ return y !== year; });
+      }
+      ui.rosterPackStatus.usingLegacyClub = false;
+    });
+  }, successMsg, options);
+}
+
+function persistAdmins(emails, successMsg, options){
+  return runSave(function(){
+    return window.fbApi.saveAdmins(emails, currentUserEmail);
+  }, successMsg, options);
+}
+
 window.addEventListener('beforeunload', function(e){
   if (!ui.saving) return;
   e.preventDefault();
@@ -1196,12 +1201,20 @@ function commitRecordFromForm(formEl){
 // 「仍要儲存」（confirm-save-roster-issues）那個 modal 按鈕的落點，兩條
 // 路徑最後都走到同一份邏輯，避免重複維護兩份幾乎一樣的程式碼。
 function finalizeRecordSave(subject, event_, organizer, date, teacher, schoolYear, awards){
+  if (ui.saving){ showToast('正在儲存中，請稍候…'); return; }
+  syncSeqCounters(STATE);
+  var nowIso = new Date().toISOString();
   var record;
-  if (ui.editingId){
+  var wasEditing = !!ui.editingId;
+  if (wasEditing){
     record = getRecord(ui.editingId);
     if (!record) { ui.editingId = null; return; }
   } else {
-    record = { id: uid('r'), seq: STATE.nextSeq, source:'manual', createdAt: new Date().toISOString(), needsReview:false, reviewNote:'' };
+    record = {
+      id: uid('r'), seq: STATE.nextSeq, source:'manual',
+      createdAt: nowIso, createdBy: currentUserEmail || '',
+      needsReview:false, reviewNote:''
+    };
     STATE.records.push(record);
     STATE.nextSeq += 1;
   }
@@ -1211,10 +1224,8 @@ function finalizeRecordSave(subject, event_, organizer, date, teacher, schoolYea
   record.date = date;
   record.teacher = teacher;
   record.schoolYear = schoolYear;
-  // 沿用既有編號（見 readAwardsFromForm 對 .award-seq-hidden 的處理），只有真正
-  // 全新的獎項（表單上新增的區塊，或這次匯入加進來的）才會缺少 seq，這裡才需要
-  // 分配下一個全域獎項編號——確保既有獎項的編號不會單純因為使用者重新儲存一次
-  // 這筆記錄的表單就改變。
+  record.updatedAt = nowIso;
+  record.updatedBy = currentUserEmail || '';
   awards.forEach(function(a){
     if (typeof a.seq !== 'number'){ a.seq = STATE.nextAwardSeq; STATE.nextAwardSeq += 1; }
   });
@@ -1232,12 +1243,11 @@ function finalizeRecordSave(subject, event_, organizer, date, teacher, schoolYea
     if (hk) record.hkWide = hk.checked;
   }
 
-  var wasEditing = !!ui.editingId;
   ui.editingId = null;
   setView('list');
   setSelectedYear(schoolYear);
   ui.expandedId = record.id;
-  saveAndPublish(wasEditing ? '已更新記錄' : '已新增記錄');
+  persistRecord(record, wasEditing ? '已更新記錄' : '已新增記錄');
 }
 
 function deleteRecord(id){
@@ -1246,7 +1256,7 @@ function deleteRecord(id){
   STATE.records.splice(idx,1);
   ui.deleteConfirmId = null;
   if (ui.expandedId === id) ui.expandedId = null;
-  saveAndPublish('已刪除記錄');
+  persistDeleteRecord(id, '已刪除記錄');
 }
 
 function toggleReviewFlag(id, val){
@@ -1254,13 +1264,11 @@ function toggleReviewFlag(id, val){
   if (!rec) return;
   rec.needsReview = val;
   if (!val) rec.reviewNote = '';
-  saveAndPublish('已更新');
+  rec.updatedAt = new Date().toISOString();
+  rec.updatedBy = currentUserEmail || '';
+  persistRecord(rec, '已更新');
 }
 
-// Swaps a subject with its neighbour in STATE.subjects — that array's own
-// order is the single canonical subject order used everywhere (list-view
-// 按科目 grouping, the add/edit form's dropdown, the list filter dropdown),
-// so this is the only place order needs to change.
 function moveSubject(subject, dir){
   var idx = STATE.subjects.indexOf(subject);
   if (idx === -1) return;
@@ -1269,24 +1277,31 @@ function moveSubject(subject, dir){
   var tmp = STATE.subjects[idx];
   STATE.subjects[idx] = STATE.subjects[next];
   STATE.subjects[next] = tmp;
-  saveAndPublish('已更新科目排序');
+  persistSettings('已更新科目排序');
 }
 
-// Permanently drops every record and roster row for one school year, to
-// keep the published state (and thus every render/search over it) from
-// growing without bound across many years. The year itself stays in
-// STATE.schoolYears (now empty) — removing that entry entirely is a
-// separate, already-existing action in 學年管理.
 function clearYearData(year){
-  var recordCount = STATE.records.filter(function(r){ return r.schoolYear === year; }).length;
+  var recIds = STATE.records.filter(function(r){ return r.schoolYear === year; }).map(function(r){ return r.id; });
+  var recordCount = recIds.length;
   var rosterCount = STATE.studentRosters.filter(function(r){ return r.schoolYear === year; }).length;
+  var clubCount = STATE.clubRosters.filter(function(r){ return r.schoolYear === year; }).length;
   STATE.records = STATE.records.filter(function(r){ return r.schoolYear !== year; });
   STATE.studentRosters = STATE.studentRosters.filter(function(r){ return r.schoolYear !== year; });
+  STATE.clubRosters = STATE.clubRosters.filter(function(r){ return r.schoolYear !== year; });
   if (ui.selectedYear === year) setSelectedYear(STATE.meta.currentSchoolYear);
   ui.expandedId = null;
   ui.deleteConfirmId = null;
   ui.modal = null;
-  saveAndPublish('已清除「' + year + '」學年的資料（' + recordCount + ' 項活動記錄、' + rosterCount + ' 筆學生名單）');
+  runSave(function(){
+    var p = Promise.resolve();
+    if (recIds.length) p = p.then(function(){ return window.fbApi.deleteRecordsBatch(recIds); });
+    p = p.then(function(){ return window.fbApi.saveStudentRosterYear(year, [], currentUserEmail); });
+    p = p.then(function(){ return window.fbApi.saveClubRosterYear(year, [], currentUserEmail); });
+    if (ui.rosterPackStatus.usingLegacyStudent || ui.rosterPackStatus.usingLegacyClub){
+      p = p.then(function(){ return window.fbApi.cleanupLegacyRosters(year); });
+    }
+    return p;
+  }, '已清除「' + year + '」學年的資料（' + recordCount + ' 項活動記錄、' + rosterCount + ' 筆學生名單、' + clubCount + ' 筆課外活動名單）');
 }
 
 /* ============================================================
@@ -1325,15 +1340,16 @@ function addRosterEntry(year, studentNo, cls, no, name, gender, dob){
   if (!name){ showToast('請輸入學生姓名'); return; }
   var result = upsertRosterEntry(year, { studentNo:studentNo, class:cls, no:no, name:name, gender:gender, dob:dob });
   if (result === 'unchanged'){ showToast('這位學生的資料沒有變化'); return; }
-  saveAndPublish(result === 'updated' ? '已更新學生資料（學生編號重複，已覆蓋）' : '已新增學生');
+  persistStudentRosterYear(year, result === 'updated' ? '已更新學生資料（學生編號重複，已覆蓋）' : '已新增學生');
 }
 
 function removeRosterEntry(id){
   var idx = STATE.studentRosters.findIndex(function(r){ return r.id === id; });
   if (idx === -1) return;
+  var year = STATE.studentRosters[idx].schoolYear;
   STATE.studentRosters.splice(idx, 1);
   ui.rosterDeleteConfirmId = null;
-  saveAndPublish('已刪除學生');
+  persistStudentRosterYear(year, '已刪除學生');
 }
 
 function copyPreviousRoster(year){
@@ -1349,7 +1365,7 @@ function copyPreviousRoster(year){
     if (result === 'added') added++;
   });
   if (!added){ showToast('「' + year + '」名單已包含全部學生'); return; }
-  saveAndPublish('已從「' + prevYear + '」帶入 ' + added + ' 位學生');
+  persistStudentRosterYear(year, '已從「' + prevYear + '」帶入 ' + added + ' 位學生');
 }
 
 // Distinct from detectImportColumns (used for award-recipient import,
@@ -1548,7 +1564,7 @@ function downloadTeacherImportTemplate(){
     ['陳小明'],
     ['李小華']
   ];
-  downloadCSV('教師名單匯入範本.csv', rows, '已下載範本（可用 Excel 開啟）');
+  downloadXLSX('教師名單匯入範本.xlsx', '教師名單範本', rows, '已下載範本（Excel 適用）');
 }
 
 /* ============================================================
@@ -1601,15 +1617,16 @@ function addClubEntry(year, club, cls, no, name){
   if (!name){ showToast('請輸入學生姓名'); return; }
   var result = upsertClubEntry(year, { club:club, class:cls, no:no, name:name });
   if (result === 'duplicate'){ showToast('這位學生已經在這個課外活動名單內'); return; }
-  saveAndPublish('已新增課外活動成員');
+  persistClubRosterYear(year, '已新增課外活動成員');
 }
 
 function removeClubEntry(id){
   var idx = STATE.clubRosters.findIndex(function(r){ return r.id === id; });
   if (idx === -1) return;
+  var year = STATE.clubRosters[idx].schoolYear;
   STATE.clubRosters.splice(idx, 1);
   ui.clubRosterDeleteConfirmId = null;
-  saveAndPublish('已刪除課外活動成員');
+  persistClubRosterYear(year, '已刪除課外活動成員');
 }
 
 // Recognizes the school's own 課外活動/學會 membership export format
@@ -1720,50 +1737,19 @@ function downloadClubImportTemplate(){
     ['乒乓球隊', '5A', '1', '陳小明'],
     ['乒乓球隊', '5A', '2', '李小華']
   ];
-  downloadCSV('課外活動名單匯入範本.csv', rows, '已下載範本（可用 Excel 開啟）');
+  downloadXLSX('課外活動名單匯入範本.xlsx', '課外活動名單範本', rows, '已下載範本（Excel 適用）', [1, 2]);
 }
 
 /* ============================================================
-   Admin login
+   Admin access (Email 白名單自動辨識)
    ============================================================ */
 
-function requireAdmin(nextView){
-  if (ui.adminMode){ setView(nextView); render(); return; }
-  ui.modal = { type:'login', nextView: nextView };
-  renderModal();
-}
-
-// 2026-09-21 Firebase 版本：密碼是否正確，改由 Firestore 規則核對（見
-// firebase-init.js 的 adminLogin()）——這裡送出去、等結果回來才知道對不對，
-// 不再是本地字串比對，所以整個函式變成非同步。密碼一旦核對成功，Firestore 那邊
-// 會記住「這個帳號現在是管理員」，之後的管理員操作不需要再重新輸入密碼（見
-// firestore.rules 的 isAdmin() 說明）。
-function attemptLogin(password){
-  var box = document.getElementById('login-error');
-  if (box) box.hidden = true;
-  if (!window.fbApi){
-    if (box) box.hidden = false;
-    return;
+function refreshAdminMode(){
+  var wasAdmin = ui.adminMode;
+  ui.adminMode = !!(window.fbApi && window.fbApi.isAdminEmail(currentUserEmail, STATE && STATE.adminEmails));
+  if (wasAdmin && !ui.adminMode && GATED_VIEWS[ui.view]){
+    setView('list');
   }
-  window.fbApi.adminLogin(password).then(function(){
-    ui.adminMode = true;
-    safeSessionSet('awardsAdminMode','1');
-    var next = (ui.modal && ui.modal.nextView) || ui.view;
-    ui.modal = null;
-    setView(GATED_VIEWS[next] ? next : ui.view);
-    render();
-  }).catch(function(){
-    var errBox = document.getElementById('login-error');
-    if (errBox) errBox.hidden = false;
-  });
-}
-
-function adminLogout(){
-  ui.adminMode = false;
-  safeSessionRemove('awardsAdminMode');
-  if (GATED_VIEWS[ui.view]) setView('list');
-  render();
-  if (window.fbApi) window.fbApi.adminLogout();
 }
 
 /* ============================================================
@@ -1786,7 +1772,7 @@ function renderShell(){
     var active = ui.view === item.id;
     var pill = '';
     if (item.id === 'settings' && reviewCount > 0) pill = '<span class="count-pill warn">' + reviewCount + '</span>';
-    if (item.id === 'list') pill = '<span class="count-pill">' + recordsThisYear.length + '</span>';
+    if (item.id === 'list') pill = '<span class="count-pill" id="nav-list-count">' + recordsThisYear.length + '</span>';
     return '<button class="nav-btn' + (active?' active':'') + '" data-action="nav" data-view="' + item.id + '">' +
       esc(item.label) + pill + '</button>';
   }).join('');
@@ -1796,52 +1782,48 @@ function renderShell(){
   }).join('');
 
   var adminHtml = ui.adminMode
-    ? '<button class="admin-pill" type="button" data-action="admin-logout"><span class="dot"></span>管理員模式（登出）</button>'
-    : '<button class="admin-pill" type="button" data-action="open-login">管理員登入</button>';
+    ? '<span class="admin-badge" title="此帳號已具備管理員權限"><span class="dot"></span>管理員</span>'
+    : '';
 
-  // 2026-09-21 Firebase 版本：目前用哪個 @lwcps.edu.hk 帳號登入、登出（Google 帳號，
-  // 不是上面的管理員密碼）——currentUserEmail 由檔案最後 Firebase bootstrap 段落
-  // 的 fbApi.onAuthChange() 設定。
   var userHtml = currentUserEmail
-    ? '<button class="admin-pill" type="button" data-action="google-logout" title="登出 Google 帳號">' + esc(currentUserEmail) + ' · 登出</button>'
+    ? '<button class="admin-pill" type="button" data-action="google-logout" title="目前登入：' + escAttr(currentUserEmail) + '（按此登出）">' + esc(shortUserLabel(currentUserEmail)) + ' · 登出</button>'
     : '';
 
   return (
     '<div class="header">' +
       '<div class="header-inner">' +
         '<div class="brand">' +
-          '<span class="brand-mark">學生獲獎紀錄</span>' +
-          '<span class="brand-name">' + esc(STATE.meta.schoolName || '') + '</span>' +
+          '<img class="brand-logo" src="icon.png" alt="" onerror="this.style.display=\'none\'">' +
+          '<div class="brand-text">' +
+            '<span class="brand-mark">學生獲獎紀錄</span>' +
+            '<span class="brand-name">' + esc(STATE.meta.schoolName || '') + '</span>' +
+          '</div>' +
         '</div>' +
         '<nav class="nav-group">' + navHtml + '</nav>' +
         '<div class="header-spacer"></div>' +
-        '<select class="year-select" id="year-select">' + yearOptions + '</select>' +
-        userHtml +
-        adminHtml +
+        '<div class="header-tools">' +
+          '<select class="year-select" id="year-select" aria-label="選擇學年">' + yearOptions + '</select>' +
+          adminHtml +
+          userHtml +
+        '</div>' +
       '</div>' +
     '</div>' +
-    // 2026-09-28 新增：上次存檔失敗時的常駐提醒（跟 showToast 那種幾秒後
-    // 自動消失的提示不同，這裡會一直顯示到下一次存檔成功為止）——原本存檔
-    // 失敗只有一個 4 秒左右的 toast，稍微沒注意到就會錯過，畫面上看起來
-    // 還是「已經存好」的樣子（因為 STATE 本身已經改了，只是還沒真正寫進
-    // Firestore），使用者很容易誤以為存檔成功，直到重新整理頁面才發現
-    // 資料不見了。ui.syncOK 只有 saveAndPublish() 的 then／catch 會設定，
-    // 初始值 null（還沒存過檔）不顯示這個提醒。
     (ui.syncOK === false
       ? '<div class="banner banner-warn" style="margin:0;border-radius:0;justify-content:center">' +
-          '尚有變更未能成功存到伺服器，重新整理頁面前的內容可能會遺失，請檢查網路連線。' +
-          '<button type="button" class="btn btn-sm" style="margin-left:10px" data-action="retry-sync">重試</button>' +
+          '尚有變更未能成功存到伺服器，請檢查網路連線。' +
+          '<button type="button" class="btn btn-sm" style="margin-left:10px" data-action="retry-sync" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>重試</button>' +
         '</div>'
       : '') +
+    '<div id="remote-update-banner"' + (ui.hasPendingRemoteUpdate ? '' : ' hidden') + '>' +
+      '<div class="banner banner-info" style="margin:0;border-radius:0;justify-content:center;align-items:center">' +
+        '<span>其他老師剛剛更新了資料庫內容（為免影響你目前編輯，畫面暫未重繪）。</span>' +
+        '<button type="button" class="btn btn-sm" style="margin-left:10px" data-action="apply-pending-refresh">立即重新整理畫面</button>' +
+      '</div>' +
+    '</div>' +
     '<div class="page-header"><div class="page-header-inner">' +
       '<div><h1>' + esc(viewTitle()) + '</h1><div class="sub">' + esc(viewSub()) + '</div></div>' +
     '</div></div>' +
     '<div class="content" id="view-content">' + renderView() + '</div>' +
-    // 2026-09-28：#toast-wrap 已搬到 index.html、變成 #app-root 的兄弟元素，
-    // 不再是 renderShell() 回傳內容的一部分——原因見 index.html 裡對應位置
-    // 的說明（render() 每次都會整段重建這裡回傳的內容，toast 提示如果還放
-    // 在這裡面，會在使用者看到之前就被下一次 render() 砍掉）。這裡刻意保留
-    // 這則註解，避免日後有人以為「toast-wrap 不見了」又把它加回來。
     '<div id="modal-root"></div>'
   );
 }
@@ -1887,26 +1869,6 @@ function renderModal(){
   var container = document.getElementById('modal-root');
   if (!container) return;
   if (!ui.modal){ container.innerHTML = ''; return; }
-
-  if (ui.modal.type === 'login'){
-    container.innerHTML =
-      '<div class="modal-backdrop" data-action="modal-backdrop">' +
-        '<div class="modal">' +
-          '<h3 style="margin-bottom:14px">管理員登入' + hintIcon('輸入管理員密碼以查看統計排行及設定頁面') + '</h3>' +
-          '<form id="login-form" class="stack">' +
-            '<input type="password" id="login-password" placeholder="密碼" autocomplete="off">' +
-            '<div id="login-error" class="banner banner-warn" hidden>密碼錯誤，請重新輸入</div>' +
-            '<div class="row" style="justify-content:flex-end">' +
-              '<button type="button" class="btn" data-action="close-modal">取消</button>' +
-              '<button type="submit" class="btn btn-primary">登入</button>' +
-            '</div>' +
-          '</form>' +
-        '</div>' +
-      '</div>';
-    var pw = document.getElementById('login-password');
-    if (pw) pw.focus();
-    return;
-  }
 
   if (ui.modal.type === 'import'){
     var groups = ui.modal.groups;
@@ -1964,21 +1926,23 @@ function renderModal(){
 
   if (ui.modal.type === 'clear-year'){
     var cyYear = ui.modal.year;
+    var cyParts = [];
+    if (ui.modal.recordCount) cyParts.push(ui.modal.recordCount + ' 項活動記錄');
+    if (ui.modal.rosterCount) cyParts.push(ui.modal.rosterCount + ' 筆學生名單');
+    if (ui.modal.clubCount) cyParts.push(ui.modal.clubCount + ' 筆課外活動名單');
     container.innerHTML =
       '<div class="modal-backdrop" data-action="modal-backdrop">' +
         '<div class="modal">' +
           '<h3>清除學年資料</h3>' +
-          '<div class="banner banner-warn" style="margin:10px 0">此操作會永久刪除「' + esc(cyYear) + '」學年的全部獲獎記錄' +
-            (ui.modal.rosterCount ? '及學生名單' : '') + '，且無法復原。</div>' +
-          '<div class="hint" style="margin-bottom:10px">將刪除 ' + ui.modal.recordCount + ' 項活動記錄' +
-            (ui.modal.rosterCount ? '、' + ui.modal.rosterCount + ' 筆學生名單資料' : '') + '。</div>' +
+          '<div class="banner banner-warn" style="margin:10px 0">此操作會永久刪除「' + esc(cyYear) + '」學年的全部獲獎記錄、學生名單及課外活動名單，且無法復原。</div>' +
+          '<div class="hint" style="margin-bottom:10px">將刪除：' + (cyParts.join('、') || '0 筆資料') + '。</div>' +
           '<div class="field">' +
             '<label>請輸入學年名稱「' + esc(cyYear) + '」以確認</label>' +
             '<input type="text" id="clear-year-confirm-input" placeholder="' + escAttr(cyYear) + '" autocomplete="off">' +
           '</div>' +
           '<div class="row" style="justify-content:flex-end;margin-top:14px">' +
             '<button class="btn" type="button" data-action="close-modal">取消</button>' +
-            '<button class="btn btn-danger" type="button" data-action="confirm-clear-year">確認清除</button>' +
+            '<button class="btn btn-danger" type="button" data-action="confirm-clear-year" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>確認清除</button>' +
           '</div>' +
         '</div>' +
       '</div>';
@@ -2268,10 +2232,11 @@ function recipientRowHTML(rp, teacherMode){
 function rosterPickerHTML(){
   return (
     '<div class="ms-dropdown roster-picker">' +
-      '<button type="button" class="btn btn-sm" data-action="toggle-roster-picker" title="先選班別，再勾選多位學生一次加入">從學生名單選取</button>' +
-      '<div class="ms-panel roster-picker-panel" hidden style="width:260px;max-width:80vw">' +
-        '<select class="roster-picker-class" aria-label="選擇班別"><option value="">請選擇班別</option></select>' +
-        '<div class="roster-picker-list ms-options"><div class="ms-option-empty">請先選擇班別</div></div>' +
+      '<button type="button" class="btn btn-sm" data-action="toggle-roster-picker" title="可選班別或直接搜尋全校學生，勾選多位一次加入">從學生名單選取</button>' +
+      '<div class="ms-panel roster-picker-panel" hidden style="width:280px;max-width:85vw">' +
+        '<select class="roster-picker-class" aria-label="選擇班別"><option value="">全部班別（可輸入搜尋）</option></select>' +
+        '<input type="search" class="roster-picker-search" placeholder="搜尋姓名、班別或學號…" aria-label="搜尋學生">' +
+        '<div class="roster-picker-list ms-options"><div class="ms-option-empty">請先選擇班別或輸入姓名搜尋</div></div>' +
         '<div class="row" style="gap:6px;justify-content:space-between;align-items:center">' +
           '<button type="button" class="btn btn-sm btn-ghost" data-action="roster-picker-toggle-all">全選/取消全選</button>' +
           '<button type="button" class="btn btn-sm btn-primary" data-action="roster-picker-add">加入所選（<span class="roster-picker-count">0</span>）</button>' +
@@ -2281,43 +2246,49 @@ function rosterPickerHTML(){
   );
 }
 
-// 面板一開啟（見下方 toggle-roster-picker 事件）就即時讀取表單目前的學年（`#f-year`，而不是
-// rec.schoolYear 或 ui.selectedYear 這種可能過時的值——使用者很可能是在新增表單裡先改了學年下拉
-// 選單才要選學生），重新產生班別選項，確保永遠對應使用者「現在」選定的學年，不會因為表單渲染之後
-// 又切換學年而顯示錯誤學年的班別。
 function populateRosterPickerClasses(wrap){
   var yearEl = document.getElementById('f-year');
   var year = yearEl ? yearEl.value : ui.selectedYear;
   var classes = rosterClassesForYear(year);
   var classSel = wrap.querySelector('.roster-picker-class');
-  classSel.innerHTML = '<option value="">請選擇班別</option>' +
+  classSel.innerHTML = '<option value="">全部班別（可輸入搜尋）</option>' +
     classes.map(function(c){ return '<option value="' + escAttr(c) + '">' + esc(c) + '</option>'; }).join('');
   classSel.value = '';
+  var searchEl = wrap.querySelector('.roster-picker-search');
+  if (searchEl) searchEl.value = '';
   var listEl = wrap.querySelector('.roster-picker-list');
   listEl.innerHTML = classes.length
-    ? '<div class="ms-option-empty">請先選擇班別</div>'
+    ? '<div class="ms-option-empty">請選擇班別，或直接輸入姓名／班別搜尋全校學生</div>'
     : '<div class="ms-option-empty">此學年尚未建立學生名單，可在「學生名單」頁面新增，或繼續用上面的「+ 新增得獎學生」手動輸入</div>';
   updateRosterPickerCount(wrap);
 }
 
-// 勾選清單本身：同一班別內，已經出現在這個獎項得獎人清單（班別+姓名完全相符）的學生會顯示「（已
-// 加入）」並停用 checkbox，避免重複加入同一位學生兩次；這個「已加入」判斷只看目前這個獎項區塊自己
-// 的得獎人清單，不同獎項之間互不影響（同一位學生本來就可能在同一筆記錄底下拿到不同獎項）。
-function renderRosterPickerStudentList(wrap, cls){
+function renderRosterPickerStudentList(wrap, cls, query){
   var listEl = wrap.querySelector('.roster-picker-list');
-  if (!cls){
-    listEl.innerHTML = '<div class="ms-option-empty">請先選擇班別</div>';
+  var q = String(query !== undefined ? query : ((wrap.querySelector('.roster-picker-search') || {}).value || '')).trim().toLowerCase();
+  if (!cls && !q){
+    listEl.innerHTML = '<div class="ms-option-empty">請選擇班別，或直接輸入姓名／班別搜尋全校學生</div>';
     updateRosterPickerCount(wrap);
     return;
   }
   var yearEl = document.getElementById('f-year');
   var year = yearEl ? yearEl.value : ui.selectedYear;
-  var students = rosterStudentsForClass(year, cls);
+  var students = cls ? rosterStudentsForClass(year, cls) : studentRosterForYear(year).slice().sort(function(a,b){
+    return (a.class||'').localeCompare(b.class||'') || String(a.no||'').localeCompare(String(b.no||''), undefined, {numeric:true});
+  });
+  if (q){
+    students = students.filter(function(s){
+      var hay = ((s.class||'') + ' ' + (s.no||'') + ' ' + (s.name||'') + ' ' + (s.studentNo||'')).toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
   if (!students.length){
-    listEl.innerHTML = '<div class="ms-option-empty">此班別暫無學生名單資料</div>';
+    listEl.innerHTML = '<div class="ms-option-empty">找不到符合條件的學生</div>';
     updateRosterPickerCount(wrap);
     return;
   }
+  var capped = !cls && students.length > 80;
+  if (capped) students = students.slice(0, 80);
   var awardBlock = wrap.closest('.award-block');
   var existing = {};
   awardBlock.querySelectorAll('.recipient-row').forEach(function(row){
@@ -2327,12 +2298,15 @@ function renderRosterPickerStudentList(wrap, cls){
     if (nm) existing[clsEl.value.trim() + '|' + nm] = true;
   });
   listEl.innerHTML = students.map(function(s){
-    var already = !!existing[cls + '|' + (s.name || '').trim()];
+    var sCls = s.class || '';
+    var sNo = normalizeNo(s.no || '');
+    var already = !!existing[sCls + '|' + (s.name || '').trim()];
+    var labelText = (sCls ? sCls : '') + (sNo ? '(' + sNo + ')' : '') + (sCls || sNo ? ' ' : '') + (s.name || '');
     return '<label class="ms-option">' +
-      '<input type="checkbox" class="roster-picker-student" data-class="' + escAttr(cls) + '" data-no="' + escAttr(s.no || '') + '" data-name="' + escAttr(s.name || '') + '"' + (already ? ' disabled' : '') + '>' +
-      esc((s.no ? '(' + s.no + ') ' : '') + s.name) + (already ? '（已加入）' : '') +
+      '<input type="checkbox" class="roster-picker-student" data-class="' + escAttr(sCls) + '" data-no="' + escAttr(sNo) + '" data-name="' + escAttr(s.name || '') + '"' + (already ? ' disabled' : '') + '>' +
+      esc(labelText) + (already ? '（已加入）' : '') +
     '</label>';
-  }).join('');
+  }).join('') + (capped ? '<div class="ms-option-empty">符合人數較多，僅顯示前 80 筆，請輸入更精確字詞或先選班別</div>' : '');
   updateRosterPickerCount(wrap);
 }
 
@@ -2342,20 +2316,14 @@ function updateRosterPickerCount(wrap){
   if (countEl) countEl.textContent = n;
 }
 
-// "從課外活動名單選取"：與上面的 rosterPickerHTML 同一個構想，差別是先選
-// 課外活動（而不是班別），資料來源是 STATE.clubRosters（見上方
-// clubNamesForYear/clubMembersForClub）。一個活動通常橫跨多個班別（不像
-// 學生名單選取那樣先選定一個班別），所以名單裡每個成員都要各自顯示班別，
-// 不能像學生名單選取那樣把班別放在選單、清單裡只顯示學號＋姓名。同樣需要
-// 管理員先在「設定與匯出」頁面的「課外活動名單」建立好資料，此面板才有東西
-// 可選；尚未建立資料的活動/學年會顯示提示文字，不影響原本手動輸入的路徑。
 function clubPickerHTML(){
   return (
     '<div class="ms-dropdown club-picker">' +
-      '<button type="button" class="btn btn-sm" data-action="toggle-club-picker" title="先選課外活動，再勾選多位學生一次加入">從課外活動名單選取</button>' +
-      '<div class="ms-panel club-picker-panel" hidden style="width:260px;max-width:80vw">' +
-        '<select class="club-picker-club" aria-label="選擇課外活動"><option value="">請選擇課外活動</option></select>' +
-        '<div class="club-picker-list ms-options"><div class="ms-option-empty">請先選擇課外活動</div></div>' +
+      '<button type="button" class="btn btn-sm" data-action="toggle-club-picker" title="可選課外活動或直接搜尋成員姓名一次加入">從課外活動名單選取</button>' +
+      '<div class="ms-panel club-picker-panel" hidden style="width:280px;max-width:85vw">' +
+        '<select class="club-picker-club" aria-label="選擇課外活動"><option value="">全部課外活動（可輸入搜尋）</option></select>' +
+        '<input type="search" class="club-picker-search" placeholder="搜尋成員姓名、班別或活動…" aria-label="搜尋課外活動成員">' +
+        '<div class="club-picker-list ms-options"><div class="ms-option-empty">請先選擇課外活動或輸入姓名搜尋</div></div>' +
         '<div class="row" style="gap:6px;justify-content:space-between;align-items:center">' +
           '<button type="button" class="btn btn-sm btn-ghost" data-action="club-picker-toggle-all">全選/取消全選</button>' +
           '<button type="button" class="btn btn-sm btn-primary" data-action="club-picker-add">加入所選（<span class="club-picker-count">0</span>）</button>' +
@@ -2370,31 +2338,44 @@ function populateClubPickerClubs(wrap){
   var year = yearEl ? yearEl.value : ui.selectedYear;
   var clubs = clubNamesForYear(year);
   var clubSel = wrap.querySelector('.club-picker-club');
-  clubSel.innerHTML = '<option value="">請選擇課外活動</option>' +
+  clubSel.innerHTML = '<option value="">全部課外活動（可輸入搜尋）</option>' +
     clubs.map(function(c){ return '<option value="' + escAttr(c) + '">' + esc(c) + '</option>'; }).join('');
   clubSel.value = '';
+  var searchEl = wrap.querySelector('.club-picker-search');
+  if (searchEl) searchEl.value = '';
   var listEl = wrap.querySelector('.club-picker-list');
   listEl.innerHTML = clubs.length
-    ? '<div class="ms-option-empty">請先選擇課外活動</div>'
+    ? '<div class="ms-option-empty">請選擇課外活動，或直接輸入成員姓名搜尋</div>'
     : '<div class="ms-option-empty">此學年尚未建立課外活動名單，可在「設定與匯出」頁面新增，或繼續用上面的「+ 新增得獎學生」手動輸入</div>';
   updateClubPickerCount(wrap);
 }
 
-function renderClubPickerMemberList(wrap, club){
+function renderClubPickerMemberList(wrap, club, query){
   var listEl = wrap.querySelector('.club-picker-list');
-  if (!club){
-    listEl.innerHTML = '<div class="ms-option-empty">請先選擇課外活動</div>';
+  var q = String(query !== undefined ? query : ((wrap.querySelector('.club-picker-search') || {}).value || '')).trim().toLowerCase();
+  if (!club && !q){
+    listEl.innerHTML = '<div class="ms-option-empty">請選擇課外活動，或直接輸入成員姓名搜尋</div>';
     updateClubPickerCount(wrap);
     return;
   }
   var yearEl = document.getElementById('f-year');
   var year = yearEl ? yearEl.value : ui.selectedYear;
-  var members = clubMembersForClub(year, club);
+  var members = club ? clubMembersForClub(year, club) : clubRosterForYear(year).slice().sort(function(a,b){
+    return (a.club||'').localeCompare(b.club||'', 'zh-Hant') || (a.class||'').localeCompare(b.class||'') || String(a.no||'').localeCompare(String(b.no||''), undefined, {numeric:true});
+  });
+  if (q){
+    members = members.filter(function(m){
+      var hay = ((m.club||'') + ' ' + (m.class||'') + ' ' + (m.no||'') + ' ' + (m.name||'')).toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+  }
   if (!members.length){
-    listEl.innerHTML = '<div class="ms-option-empty">此活動暫無成員名單資料</div>';
+    listEl.innerHTML = '<div class="ms-option-empty">找不到符合條件的成員</div>';
     updateClubPickerCount(wrap);
     return;
   }
+  var capped = !club && members.length > 80;
+  if (capped) members = members.slice(0, 80);
   var awardBlock = wrap.closest('.award-block');
   var existing = {};
   awardBlock.querySelectorAll('.recipient-row').forEach(function(row){
@@ -2404,12 +2385,16 @@ function renderClubPickerMemberList(wrap, club){
     if (nm) existing[clsEl.value.trim() + '|' + nm] = true;
   });
   listEl.innerHTML = members.map(function(m){
-    var already = !!existing[(m.class||'') + '|' + (m.name || '').trim()];
+    var mCls = m.class || '';
+    var mNo = normalizeNo(m.no || '');
+    var already = !!existing[mCls + '|' + (m.name || '').trim()];
+    var personText = (mCls ? mCls : '') + (mNo ? '(' + mNo + ')' : '') + (mCls || mNo ? ' ' : '') + (m.name || '');
+    var displayText = (!club && m.club ? '[' + m.club + '] ' : '') + personText;
     return '<label class="ms-option">' +
-      '<input type="checkbox" class="club-picker-student" data-class="' + escAttr(m.class || '') + '" data-no="' + escAttr(m.no || '') + '" data-name="' + escAttr(m.name || '') + '"' + (already ? ' disabled' : '') + '>' +
-      esc((m.class ? m.class + ' ' : '') + (m.no ? '(' + m.no + ') ' : '') + m.name) + (already ? '（已加入）' : '') +
+      '<input type="checkbox" class="club-picker-student" data-class="' + escAttr(mCls) + '" data-no="' + escAttr(mNo) + '" data-name="' + escAttr(m.name || '') + '"' + (already ? ' disabled' : '') + '>' +
+      esc(displayText) + (already ? '（已加入）' : '') +
     '</label>';
-  }).join('');
+  }).join('') + (capped ? '<div class="ms-option-empty">符合人數較多，僅顯示前 80 筆，請輸入更精確字詞或先選活動</div>' : '');
   updateClubPickerCount(wrap);
 }
 
@@ -2622,7 +2607,7 @@ function renderAddView(){
 
       '<div class="row" style="justify-content:flex-end">' +
         (ui.editingId ? '<button type="button" class="btn" data-action="cancel-edit">取消</button>' : '') +
-        '<button type="submit" class="btn btn-primary">' + (ui.editingId ? '更新記錄' : '儲存記錄') + '</button>' +
+        '<button type="submit" class="btn btn-primary" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>' + (ui.editingId ? '更新記錄' : '儲存記錄') + '</button>' +
       '</div>' +
     '</form>' +
     '</div>'
@@ -2878,7 +2863,7 @@ function downloadBulkImportTemplate(){
     ['2026-2027', '音樂科', '校際音樂節', '香港學校音樂及朗誦協會', '2026-12-01', '楊美貞', '', '最佳指導老師獎', '教師', '', '', '楊美貞老師'],
     ['2026-2027', '中文科', '全民國家安全教育日', '香港升旗總會', '2026-04-15', '李潔欣', '', '積極參與獎', '學校', '', '', STATE.meta.schoolName || '樂華天主教小學']
   ];
-  downloadCSV('批次匯入活動記錄範本.csv', rows, '已下載範本（可用 Excel 開啟）');
+  downloadXLSX('批次匯入活動記錄範本.xlsx', '批次匯入範本', rows, '已下載範本（Excel 適用）', [0, 4, 9, 10]);
 }
 
 function handleImportFile(file){
@@ -2929,11 +2914,20 @@ function applyImportGroups(groups){
 // (used to count how many records in scope have a date the月份篩選 can't
 // parse — see extractMonthFromDate — without recursively duplicating the
 // other filter conditions).
+function matchesMonthFilter(dateStr, filterVal){
+  if (filterVal === 'all') return true;
+  var m = extractMonthFromDate(dateStr);
+  if (!m) return false;
+  if (filterVal === 'term1') return m === '09' || m === '10' || m === '11' || m === '12' || m === '01';
+  if (filterVal === 'term2') return m === '02' || m === '03' || m === '04' || m === '05' || m === '06' || m === '07';
+  return m === filterVal;
+}
+
 function matchesStructuralFilters(rec, skipMonth){
   if (rec.schoolYear !== ui.selectedYear) return false;
   if (ui.listSubject !== 'all' && rec.subject !== ui.listSubject) return false;
   if (ui.listOnlyReview && !rec.needsReview) return false;
-  if (!skipMonth && ui.listMonth !== 'all' && extractMonthFromDate(rec.date) !== ui.listMonth) return false;
+  if (!skipMonth && !matchesMonthFilter(rec.date, ui.listMonth)) return false;
   return true;
 }
 
@@ -3043,22 +3037,37 @@ function renderListView(){
     ? ''
     : '<input type="search" id="list-search" placeholder="' + (ui.listGroupBy === 'student' ? '搜尋學生姓名…' : '搜尋活動、獎項、學生、班別、老師…') + '" value="' + escAttr(ui.listSearch) + '">';
 
-  var monthOptions = '<option value="all">全部月份</option>';
+  var monthOptions =
+    '<option value="all"' + (ui.listMonth==='all'?' selected':'') + '>全部月份</option>' +
+    '<option value="term1"' + (ui.listMonth==='term1'?' selected':'') + '>上學期（9–1月）</option>' +
+    '<option value="term2"' + (ui.listMonth==='term2'?' selected':'') + '>下學期（2–7月）</option>';
   for (var mIdx = 1; mIdx <= 12; mIdx++){
     var mVal = String(mIdx).padStart(2, '0');
     monthOptions += '<option value="' + mVal + '"' + (ui.listMonth===mVal?' selected':'') + '>' + mIdx + '月</option>';
   }
   var monthHtml = '<select id="list-month-filter">' + monthOptions + '</select>';
 
-  // 「無法辨識月份」提示：只在有揀選特定月份時才計算並顯示，避免平時多一行雜訊。
-  // 用 skipMonth=true 取得「年份／科目／待確認」已篩選、但未套用月份篩選的集合，
-  // 才能準確數出「不是這個月、但其實是因為日期格式無法辨識」的記錄數。
+  // 收集本學年記錄中出現過但已從 STATE.subjects 移除的「孤兒科目」，確保篩選選單仍可查到舊紀錄
+  var orphanSubjects = [];
+  var knownSubj = {};
+  STATE.subjects.forEach(function(s){ knownSubj[s] = true; });
+  recordsForYear(ui.selectedYear).forEach(function(r){
+    if (r.subject && !knownSubj[r.subject]){
+      knownSubj[r.subject] = true;
+      orphanSubjects.push(r.subject);
+    }
+  });
+  var subjectFilterOptions =
+    '<option value="all">全部科目</option>' +
+    STATE.subjects.map(function(s){ return '<option value="' + escAttr(s) + '"' + (ui.listSubject===s?' selected':'') + '>' + esc(s) + '</option>'; }).join('') +
+    orphanSubjects.map(function(s){ return '<option value="' + escAttr(s) + '"' + (ui.listSubject===s?' selected':'') + '>' + esc(s) + '（已移除）</option>'; }).join('');
+
   var unknownDateHint = '';
   if (ui.listMonth !== 'all'){
     var preMonthRecs = STATE.records.filter(function(r){ return matchesStructuralFilters(r, true); });
     var unknownCount = preMonthRecs.filter(function(r){ return !extractMonthFromDate(r.date); }).length;
     if (unknownCount > 0){
-      unknownDateHint = '<div class="hint" style="margin-top:2px">另有 ' + unknownCount + ' 項活動因日期格式無法自動辨識月份（如「4月」以外的不規則寫法或未填日期），已從月份篩選結果中排除；選「全部月份」可查看全部。</div>';
+      unknownDateHint = '<div class="hint" style="margin-top:2px">另有 ' + unknownCount + ' 項活動因日期格式無法自動辨識月份（如「4月」以外的不規則寫法或未填日期），已從月份／學期篩選結果中排除；選「全部月份」可查看全部。</div>';
     }
   }
 
@@ -3071,8 +3080,7 @@ function renderListView(){
         searchHtml +
         extraFilterHtml +
         '<select id="list-subject-filter">' +
-          '<option value="all">全部科目</option>' +
-          STATE.subjects.map(function(s){ return '<option value="' + escAttr(s) + '"' + (ui.listSubject===s?' selected':'') + '>' + esc(s) + '</option>'; }).join('') +
+          subjectFilterOptions +
         '</select>' +
         monthHtml +
         (ui.adminMode ? '<label class="check-inline"><input type="checkbox" id="list-only-review" ' + (ui.listOnlyReview?'checked':'') + '> 只顯示待確認</label>' : '') +
@@ -3147,9 +3155,13 @@ function buildRecordRow(rec){
       '</div>' +
       (rec.reviewNote ? '<div class="banner banner-warn" style="margin-top:10px">' + esc(rec.reviewNote) + '</div>' : '');
     }
+    var auditParts = [];
+    if (rec.createdBy) auditParts.push('建立：' + esc(shortUserLabel(rec.createdBy)) + (rec.createdAt ? '（' + esc(formatAuditTime(rec.createdAt)) + '）' : ''));
+    if (rec.updatedBy) auditParts.push('最後修改：' + esc(shortUserLabel(rec.updatedBy)) + (rec.updatedAt ? '（' + esc(formatAuditTime(rec.updatedAt)) + '）' : ''));
+    var auditHtml = auditParts.length ? '<div class="audit-meta">' + auditParts.map(function(p){ return '<span>' + p + '</span>'; }).join('') + '</div>' : '';
     detailRow =
       '<tr><td colspan="5" style="padding:0">' +
-        '<div class="expand-panel">' + groupsHtml + adminInfo + '</div>' +
+        '<div class="expand-panel">' + groupsHtml + adminInfo + auditHtml + '</div>' +
       '</td></tr>';
   }
   return mainRow + detailRow;
@@ -3392,30 +3404,55 @@ function rosterRowHTML(r){
 // renderRosterSection／'roster-prev-page'／'roster-next-page' 三處配合使用）。
 var ROSTER_PAGE_SIZE = 50;
 
-function renderRosterSection(){
+function renderRosterTableBody(){
   var year = ui.rosterYear || ui.selectedYear;
-  var roster = studentRosterForYear(year).slice().sort(function(a,b){
+  var fullRoster = studentRosterForYear(year).slice().sort(function(a,b){
     return (a.class||'').localeCompare(b.class||'') || String(a.no||'').localeCompare(String(b.no||''), undefined, {numeric:true});
   });
-  var yearOptions = STATE.schoolYears.map(function(y){
-    return '<option value="' + escAttr(y) + '"' + (y===year?' selected':'') + '>' + esc(y) + '</option>';
-  }).join('');
-  var years = sortedSchoolYears();
-  var canCopy = years.indexOf(year) > 0;
-
-  // 夾住目前頁碼：資料筆數可能因新增/刪除/匯入而改變（尤其 saveAndPublish 後整頁
-  // 重新載入，ui.rosterPage 會重設回 1，但保險起見這裡仍夾一次，避免例如切換學年
-  // 後停留在一個超出範圍的頁碼、看到空白表格）。
+  if (!fullRoster.length){
+    return '<div class="cell-muted">「' + esc(year) + '」尚未輸入學生名單。</div>';
+  }
+  var q = (ui.rosterSearch || '').trim().toLowerCase();
+  var clsFilter = ui.rosterClassFilter || '';
+  var roster = fullRoster.filter(function(r){
+    if (clsFilter && (r.class || '') !== clsFilter) return false;
+    if (q){
+      var hay = ((r.studentNo||'') + ' ' + (r.class||'') + ' ' + (r.no||'') + ' ' + (r.name||'')).toLowerCase();
+      if (hay.indexOf(q) === -1) return false;
+    }
+    return true;
+  });
+  if (!roster.length){
+    return '<div class="cell-muted">找不到符合篩選條件的學生（該學年共 ' + fullRoster.length + ' 位學生）。</div>';
+  }
   var totalPages = Math.max(1, Math.ceil(roster.length / ROSTER_PAGE_SIZE));
   if (ui.rosterPage > totalPages) ui.rosterPage = totalPages;
   if (ui.rosterPage < 1) ui.rosterPage = 1;
   var pageStart = (ui.rosterPage - 1) * ROSTER_PAGE_SIZE;
   var pageRoster = roster.slice(pageStart, pageStart + ROSTER_PAGE_SIZE);
+  return (
+    '<div class="table-wrap"><table class="data"><thead><tr><th>學生編號</th><th>班別</th><th>學號</th><th>姓名</th><th>性別</th><th>出生日期</th><th></th></tr></thead><tbody>' +
+      pageRoster.map(rosterRowHTML).join('') + '</tbody></table></div>' +
+    renderRosterPager(roster.length, totalPages)
+  );
+}
+
+function renderRosterSection(){
+  var year = ui.rosterYear || ui.selectedYear;
+  var yearOptions = STATE.schoolYears.map(function(y){
+    return '<option value="' + escAttr(y) + '"' + (y===year?' selected':'') + '>' + esc(y) + '</option>';
+  }).join('');
+  var years = sortedSchoolYears();
+  var canCopy = years.indexOf(year) > 0;
+  var classes = rosterClassesForYear(year);
+  var classFilterOptions = '<option value="">全部班別</option>' + classes.map(function(c){
+    return '<option value="' + escAttr(c) + '"' + (ui.rosterClassFilter === c ? ' selected' : '') + '>' + esc(c) + '</option>';
+  }).join('');
 
   return (
     '<div class="card card-pad stack">' +
       '<div class="row" style="justify-content:space-between;align-items:center;flex-wrap:wrap">' +
-        '<div class="section-title" style="margin:0">學生名單管理' + hintIcon('匯入的 Excel／CSV 需包含「學生編號」（主鍵，用作跨學年識別同一學生）、「班別」「學號」「姓名」「性別」「出生日期」六欄，第一行為標題（可先下載範本參考格式）。「匯入名單」只會新增/更新檔案內的學生，不會動其他學生；「同步名單」則會把檔案當成該學年的完整最新名單——新增插班生、更新資料有變的學生，並移除名單中不在檔案內的學生（視為已離校/退學），套用前會先顯示預覽讓你確認。「學生編號」是跨學年識別同一學生的主鍵；名單用作查詢學生獲獎記錄、核對班別/學號，並不會影響已記錄的獲獎資料本身。') + '</div>' +
+        '<div class="section-title" style="margin:0">學生名單管理' + hintIcon('匯入的 Excel／CSV 需包含「學生編號」（主鍵，用作跨學年識別同一學生）、「班別」「學號」「姓名」「性別」「出生日期」六欄，第一行為標題（可先下載範本參考格式）。「匯入名單」只會新增/更新檔案內的學生，不會動其他學生；「同步名單」則會把檔案當成該學年的完整最新名單——新增插班生、更新資料有變的學生，並移除名單中不在檔案內的學生（視為已離校/退學），套用前會先顯示預覽讓你確認。') + '</div>' +
         '<div class="row wrap">' +
           '<select id="roster-year-select">' + yearOptions + '</select>' +
           (canCopy ? '<button type="button" class="btn btn-sm" data-action="copy-previous-roster">帶入上一學年名單</button>' : '') +
@@ -3433,15 +3470,15 @@ function renderRosterSection(){
           '<option value="">性別</option><option value="男">男</option><option value="女">女</option>' +
         '</select>' +
         '<input type="date" id="roster-new-dob" aria-label="出生日期" style="max-width:160px">' +
-        '<button class="btn btn-sm" type="submit">+ 新增學生</button>' +
+        '<button class="btn btn-sm" type="submit" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>+ 新增學生</button>' +
       '</form>' +
+      '<div class="filter-bar" style="margin-bottom:0">' +
+        '<input type="search" id="roster-table-search" placeholder="篩選學生姓名、學生編號或學號…" value="' + escAttr(ui.rosterSearch) + '">' +
+        '<select id="roster-table-class-filter" aria-label="篩選班別">' + classFilterOptions + '</select>' +
+      '</div>' +
       '<input type="file" id="roster-import-file-input" accept=".xlsx,.xls,.csv" hidden>' +
       '<input type="file" id="roster-sync-file-input" accept=".xlsx,.xls,.csv" hidden>' +
-      (roster.length
-        ? '<div class="table-wrap"><table class="data"><thead><tr><th>學生編號</th><th>班別</th><th>學號</th><th>姓名</th><th>性別</th><th>出生日期</th><th></th></tr></thead><tbody>' +
-            pageRoster.map(rosterRowHTML).join('') + '</tbody></table></div>' +
-          renderRosterPager(roster.length, totalPages)
-        : '<div class="cell-muted">「' + esc(year) + '」尚未輸入學生名單。</div>') +
+      '<div id="roster-table-box">' + renderRosterTableBody() + '</div>' +
     '</div>'
   );
 }
@@ -3827,11 +3864,53 @@ function renderDataQualitySection(){
    Settings view (admin only)
    ============================================================ */
 
+function renderAdminEmailsSection(){
+  var coreList = (window.fbApi && window.fbApi.CORE_ADMIN_EMAILS) || ['wywong@lwcps.edu.hk'];
+  var allAdmins = [];
+  var seen = {};
+  coreList.concat(STATE.adminEmails || []).forEach(function(e){
+    var n = String(e || '').trim().toLowerCase();
+    if (n && !seen[n]){ seen[n] = true; allAdmins.push(n); }
+  });
+  var chips = allAdmins.map(function(email){
+    var isCore = coreList.indexOf(email) !== -1;
+    return '<span class="chip' + (isCore ? ' is-current' : '') + '">' + esc(email) +
+      (isCore ? '（核心管理員）' : '<button type="button" data-action="remove-admin-email" data-email="' + escAttr(email) + '" title="移除管理員權限">✕</button>') +
+    '</span>';
+  }).join('');
+  return (
+    '<div class="card card-pad stack">' +
+      '<div class="section-title">管理員電郵名單' + hintIcon('列入此名單的 @lwcps.edu.hk 教師帳號登入後會自動具備管理員權限（無須另外輸入密碼），可存取學生名單、統計排行與設定頁。核心管理員寫於安全規則內，不可移除，避免誤鎖系統。') + '</div>' +
+      '<div class="chip-row">' + chips + '</div>' +
+      '<form class="row wrap" id="add-admin-email-form">' +
+        '<input type="text" id="new-admin-email" placeholder="輸入教師電郵，例如：teacher@lwcps.edu.hk" style="max-width:320px">' +
+        '<button class="btn btn-sm" type="submit" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>新增管理員</button>' +
+      '</form>' +
+    '</div>'
+  );
+}
+
+function renderRosterPackSection(){
+  var st = ui.rosterPackStatus || {};
+  var needsUpgrade = !!(st.usingLegacyStudent || st.usingLegacyClub);
+  var statusBanner = needsUpgrade
+    ? '<div class="banner banner-warn">偵測到目前資料庫仍使用舊版「逐筆散裝」名單格式（學生名單 ' + (st.legacyStudentCount || 0) + ' 份文件、課外活動名單 ' + (st.legacyClubCount || 0) + ' 份文件），每次開啟網頁會消耗超過 2,000 次 Firestore 讀取配額。建議立即按下方按鈕一鍵升級為「按學年打包」格式，讀取量可節省超過 90%！</div>'
+    : '<div class="banner banner-info">已完成優化：學生名單（' + (st.studentPackYears || []).length + ' 個學年打包）與課外活動名單（' + (st.clubPackYears || []).length + ' 個學年打包）均採用按學年打包格式，大幅節省 Firebase 每日讀取配額。</div>';
+  return (
+    '<div class="card card-pad stack">' +
+      '<div class="section-title">資料庫配額優化（名單打包）</div>' +
+      statusBanner +
+      '<div class="row wrap" style="align-items:center;gap:10px">' +
+        (needsUpgrade
+          ? '<label class="check-inline"><input type="checkbox" id="pack-delete-legacy" checked> 打包完成後一併清除舊散裝文件</label>' +
+            '<button type="button" class="btn btn-primary btn-sm" data-action="upgrade-roster-packs" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>一鍵升級名單為省配額打包格式</button>'
+          : '<button type="button" class="btn btn-sm" data-action="cleanup-legacy-rosters" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>檢查並清理舊散裝名單殘留</button>') +
+      '</div>' +
+    '</div>'
+  );
+}
+
 function renderSettingsView(){
-  // Subject order here is STATE.subjects' own array order — it's the single
-  // canonical order used everywhere else too (list-view 按科目 grouping,
-  // the add/edit form's subject dropdown, the list filter dropdown), so
-  // reordering it here reorders it everywhere without extra plumbing.
   var subjectRowsHtml = STATE.subjects.map(function(s, i){
     return '<div class="row" style="align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--color-border)">' +
       '<span style="flex:1 1 auto">' + esc(s) + '</span>' +
@@ -3857,12 +3936,16 @@ function renderSettingsView(){
   return (
     '<div class="stack">' +
 
+      renderAdminEmailsSection() +
+
+      renderRosterPackSection() +
+
       '<div class="card card-pad stack">' +
         '<div class="section-title">學年管理' + hintIcon('新增記錄時預設使用「目前」學年；仍有記錄使用中的學年無法移除。') + '</div>' +
         '<div class="chip-row">' + yearChips + '</div>' +
         '<form class="row" id="add-year-form">' +
           '<input type="text" id="new-year-name" placeholder="新增學年，例如：2026-2027" style="max-width:260px">' +
-          '<button class="btn btn-sm" type="submit">新增學年</button>' +
+          '<button class="btn btn-sm" type="submit" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>新增學年</button>' +
         '</form>' +
       '</div>' +
 
@@ -3871,7 +3954,7 @@ function renderSettingsView(){
         '<div>' + subjectRowsHtml + '</div>' +
         '<form class="row" id="add-subject-form">' +
           '<input type="text" id="new-subject-name" placeholder="新增科目名稱，例如：圖書科" style="max-width:260px">' +
-          '<button class="btn btn-sm" type="submit">新增科目</button>' +
+          '<button class="btn btn-sm" type="submit" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>新增科目</button>' +
         '</form>' +
       '</div>' +
 
@@ -3880,7 +3963,7 @@ function renderSettingsView(){
         '<div class="chip-row">' + teacherChips + '</div>' +
         '<form class="row" id="add-teacher-form">' +
           '<input type="text" id="new-teacher-name" placeholder="新增教師姓名" style="max-width:260px">' +
-          '<button class="btn btn-sm" type="submit">新增教師</button>' +
+          '<button class="btn btn-sm" type="submit" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>新增教師</button>' +
         '</form>' +
         '<div class="row">' +
           '<button type="button" class="btn btn-sm" data-action="open-teacher-import">匯入 Excel</button>' +
@@ -3895,14 +3978,17 @@ function renderSettingsView(){
 
       '<div class="card card-pad stack">' +
         '<div class="section-title">匯出資料</div>' +
-        '<div class="hint">匯出成 CSV 檔案（每個獎項的每位得獎學生一行）——雙擊或用 Excel 開啟／匯入即為 Excel 試算表；此頁面所在平台的下載功能不支援直接產生 .xlsx 檔案，CSV 已可完整對應 Excel 需要的欄位與內容。匯出目前選定學年（' + esc(ui.selectedYear) + '）的資料。</div>' +
-        '<div class="row"><button class="btn btn-primary" type="button" data-action="export-csv">匯出 CSV（Excel 適用）</button></div>' +
+        '<div class="hint">直接匯出原生 Excel（.xlsx）檔案（每個獎項的每位得獎學生一行，已自動保留學號前導零與最佳欄寬），亦可按需要匯出 CSV。匯出目前選定學年（' + esc(ui.selectedYear) + '）的資料。</div>' +
+        '<div class="row wrap">' +
+          '<button class="btn btn-primary" type="button" data-action="export-xlsx">匯出 Excel（.xlsx）</button>' +
+          '<button class="btn" type="button" data-action="export-csv">匯出 CSV（純文字備用）</button>' +
+        '</div>' +
       '</div>' +
 
       '<div class="card card-pad stack">' +
         '<div class="section-title">清除年度資料</div>' +
-        '<div class="hint">系統會一直累積每個學年的獲獎記錄及學生名單，年份一多可能令載入及搜尋變慢。' +
-          '這裡可以永久刪除某個學年的全部獲獎記錄及學生名單，騰出空間——' +
+        '<div class="hint">系統會一直累積每個學年的獲獎記錄、學生名單及課外活動名單，年份一多可能令載入及搜尋變慢。' +
+          '這裡可以永久刪除某個學年的全部獲獎記錄、學生名單及課外活動名單，騰出空間——' +
           '<b>此操作無法復原，建議先在上方「匯出資料」備份該學年再清除</b>。無法清除目前使用中的學年，' +
           '請先在「學年管理」把其他學年設為目前學年。</div>' +
         '<div class="row" style="align-items:center;gap:10px">' +
@@ -3921,22 +4007,13 @@ function renderSettingsView(){
 }
 
 /* ============================================================
-   CSV export / template download
-   (The published-page "downloads" capability only offers a fixed set of
-   file extensions, and .xlsx is not among them, so every file this page
-   offers — exports and import templates alike — is a .csv file. CSV
-   opens directly in Excel, so this is functionally the "Excel" version
-   for anyone opening it there; there is no separate binary .xlsx file.)
+   Excel (.xlsx) & CSV export / template download
    ============================================================ */
 
 function rowsToCSV(rows){
-  return '﻿' + rows.map(function(row){ return row.map(csvEscape).join(','); }).join('\r\n');
+  return '\uFEFF' + rows.map(function(row){ return row.map(csvEscape).join(','); }).join('\r\n');
 }
 
-// 2026-09-21 GitHub + Firebase 版本：不再跑在 Claude Artifact 環境裡，沒有
-// window.claude.use('downloads') 這個能力，改用一般網頁最標準的下載做法——
-// 把內容包成 Blob、建立一個隱藏的 <a download> 連結、模擬點擊觸發瀏覽器下載，
-// 是每個瀏覽器都支援、不需要任何額外套件的寫法。
 function downloadCSV(filename, rows, successMsg){
   try{
     var csv = rowsToCSV(rows);
@@ -3951,39 +4028,91 @@ function downloadCSV(filename, rows, successMsg){
     setTimeout(function(){ URL.revokeObjectURL(url); }, 1000);
     showToast(successMsg || '已下載');
   }catch(err){
-    showToast('下載失敗：' + (err && err.message ? err.message : '未知錯誤'));
+    showToast('下載失敗：' + (err && err.message ? err.message : '未知錯誤'), 4800, 'error');
   }
 }
 
-function exportCSV(){
-  // 比賽編號（rec.seq）／獎項編號（a.seq）：見上方 backfillSeqNumbers 的說明——同一個
-  // 獎項編號會在多個收件人（recipients）列中重複出現，方便在 Excel 用篩選或排序功能
-  // 一眼看出哪幾行其實是同一個獎項（例如一個團體獎有多位得獎學生）；比賽編號則能把
-  // 同一場比賽底下所有獎項/學生行群組起來。兩者都是穩定不變的整數，取代舊版只有內部
-  // 用途、對人不友善的活動編號（rec.id）欄位。
-  var header = ['學年','科目','比賽編號','活動/比賽名稱','主辦機構','比賽日期','獎項編號','項目','獎項名稱','獎項類型','班別','學號','學生姓名','負責老師','校務處理備註','學段/優點備註','待確認','全港性比賽'];
+// 原生 .xlsx 匯出：自動計算欄寬並強制指定文字欄為字串（避免 Excel 吞掉前導零，例如學號 04）；
+// 若 SheetJS 尚未載入則自動降級為 .csv，確保永遠可用。
+function downloadXLSX(filename, sheetName, rows, successMsg, textColIndices){
+  if (!window.XLSX){
+    var csvName = filename.replace(/\.xlsx$/i, '.csv');
+    downloadCSV(csvName, rows, (successMsg || '已下載') + '（Excel 元件未就緒，已自動改用 CSV）');
+    return;
+  }
+  try{
+    var ws = XLSX.utils.aoa_to_sheet(rows);
+    var textSet = {};
+    (textColIndices || []).forEach(function(idx){ textSet[idx] = true; });
+    var colWidths = [];
+    for (var r = 0; r < rows.length; r++){
+      var row = rows[r] || [];
+      for (var c = 0; c < row.length; c++){
+        var val = (row[c] === null || row[c] === undefined) ? '' : String(row[c]);
+        if (r > 0 && textSet[c] && val !== ''){
+          var addr = XLSX.utils.encode_cell({ r: r, c: c });
+          if (ws[addr]){
+            ws[addr].t = 's';
+            ws[addr].v = val;
+            ws[addr].z = '@';
+          }
+        }
+        // 以全形中文字寬度 2、半形 1 粗估最佳欄寬
+        var lines = val.split(/\r?\n/);
+        var maxLineW = 0;
+        lines.forEach(function(line){
+          var w = 0;
+          for (var k = 0; k < line.length; k++){
+            w += line.charCodeAt(k) > 255 ? 2 : 1;
+          }
+          if (w > maxLineW) maxLineW = w;
+        });
+        if (!colWidths[c] || maxLineW > colWidths[c]) colWidths[c] = maxLineW;
+      }
+    }
+    ws['!cols'] = colWidths.map(function(w){ return { wch: Math.min(48, Math.max(8, w + 3)) }; });
+    var wb = XLSX.utils.book_new();
+    var safeSheetName = String(sheetName || '資料').replace(/[\\/?*[\]:]/g, '').slice(0, 31) || '資料';
+    XLSX.utils.book_append_sheet(wb, ws, safeSheetName);
+    XLSX.writeFile(wb, filename);
+    showToast(successMsg || '已下載 Excel 檔案', 4000, 'success');
+  }catch(err){
+    showToast('匯出 Excel 失敗：' + (err && err.message ? err.message : '未知錯誤'), 4800, 'error');
+  }
+}
+
+function buildExportRows(){
+  var header = ['學年','科目','比賽編號','活動/比賽名稱','主辦機構','比賽日期','獎項編號','項目','獎項名稱','獎項類型','班別','學號','學生姓名','負責老師','校務處理備註','學段/優點備註','待確認','全港性比賽','建立者','最後修改者'];
   var rows = [header];
   recordsForYear(ui.selectedYear).forEach(function(rec){
     (rec.awards||[]).forEach(function(a){
       (a.recipients||[]).forEach(function(rp){
         rows.push([
           rec.schoolYear, rec.subject, formatRecordSeq(rec.seq), rec.event, rec.organizer,
-          rec.date, formatAwardSeq(a.seq, rec.seq), a.item || '', a.name, (a.type === 'team' ? '團體' : (a.type === 'school' ? '學校' : (a.type === 'teacher' ? '教師' : '個人'))), rp.class, rp.no || '', rp.name, rec.teacher,
-          rec.admin1 || '', rec.admin2 || '', rec.needsReview ? '是' : '', rec.hkWide ? '是' : ''
+          rec.date, formatAwardSeq(a.seq, rec.seq), a.item || '', a.name,
+          (a.type === 'team' ? '團體' : (a.type === 'school' ? '學校' : (a.type === 'teacher' ? '教師' : '個人'))),
+          rp.class, rp.no || '', rp.name, rec.teacher,
+          rec.admin1 || '', rec.admin2 || '', rec.needsReview ? '是' : '', rec.hkWide ? '是' : '',
+          rec.createdBy || '', rec.updatedBy || ''
         ]);
       });
     });
   });
-  var filename = (STATE.meta.schoolName || '學生獲獎紀錄') + '_' + ui.selectedYear + '_匯出_' + todayISO() + '.csv';
-  downloadCSV(filename, rows, '已匯出 CSV（可用 Excel 開啟）');
+  return rows;
 }
 
-// Each 統計排行 card can be exported on its own (回應使用者要求：每項統計要有獨立匯出功能）。
-// Recomputed fresh from the currently selected year rather than reusing
-// whatever renderStatsView last built, and deliberately UNTRUNCATED — the
-// on-screen bar lists cap at the top 12/15 for readability, but an export
-// is presumably for record-keeping, so it always contains the full ranking
-// regardless of what "頭 N 位" the card's title says on screen.
+function exportXLSX(){
+  var rows = buildExportRows();
+  var filename = (STATE.meta.schoolName || '學生獲獎紀錄') + '_' + ui.selectedYear + '_匯出_' + todayISO() + '.xlsx';
+  downloadXLSX(filename, ui.selectedYear + '獲獎紀錄', rows, '已匯出 Excel（.xlsx）', [0, 2, 5, 6, 10, 11]);
+}
+
+function exportCSV(){
+  var rows = buildExportRows();
+  var filename = (STATE.meta.schoolName || '學生獲獎紀錄') + '_' + ui.selectedYear + '_匯出_' + todayISO() + '.csv';
+  downloadCSV(filename, rows, '已匯出 CSV（純文字備用）');
+}
+
 function exportStatByKey(statKey){
   var records = recordsForYear(ui.selectedYear);
   var stats = computeStats(records);
@@ -4034,8 +4163,8 @@ function exportStatByKey(statKey){
   var def = defs[statKey];
   if (!def) return;
   var rows = [def.header].concat(def.entries.map(function(row){ return row; }));
-  var filename = (STATE.meta.schoolName || '學生獲獎紀錄') + '_' + yearLabel + '_' + def.label + '_' + todayISO() + '.csv';
-  downloadCSV(filename, rows, '已匯出「' + def.label + '」CSV');
+  var filename = (STATE.meta.schoolName || '學生獲獎紀錄') + '_' + yearLabel + '_' + def.label + '_' + todayISO() + '.xlsx';
+  downloadXLSX(filename, def.label, rows, '已匯出「' + def.label + '」Excel（.xlsx）', [1]);
 }
 
 function downloadAwardImportTemplate(){
@@ -4049,7 +4178,7 @@ function downloadAwardImportTemplate(){
     ['', '最佳指導老師獎', '教師', '', '', '陳志紅老師'],
     ['', '積極參與獎', '學校', '', '', STATE.meta.schoolName || '樂華天主教小學']
   ];
-  downloadCSV('獎項匯入範本.csv', rows, '已下載範本（可用 Excel 開啟）');
+  downloadXLSX('獎項匯入範本.xlsx', '獎項匯入範本', rows, '已下載範本（Excel 適用）', [3, 4]);
 }
 
 function downloadRosterImportTemplate(){
@@ -4058,7 +4187,7 @@ function downloadRosterImportTemplate(){
     ['S00123', '5A', '1', '陳小明', '男', '2015-03-12'],
     ['S00124', '5A', '2', '李小華', '女', '2015-07-30']
   ];
-  downloadCSV('學生名單匯入範本.csv', rows, '已下載範本（可用 Excel 開啟）');
+  downloadXLSX('學生名單匯入範本.xlsx', '學生名單範本', rows, '已下載範本（Excel 適用）', [0, 1, 2, 5]);
 }
 
 /* ============================================================
@@ -4194,31 +4323,26 @@ root.addEventListener('click', function(e){
   if (action === 'nav'){
     var view = btn.dataset.view;
     ui.editingId = null;
-    if (GATED_VIEWS[view] && !ui.adminMode){ requireAdmin(view); return; }
+    ui.hasPendingRemoteUpdate = false;
+    if (GATED_VIEWS[view] && !ui.adminMode){ showToast('此頁面僅供管理員存取'); return; }
     setView(view);
     render();
     return;
   }
-  if (action === 'open-login'){
-    ui.modal = { type:'login', nextView: ui.view };
-    renderModal();
-    return;
-  }
   if (action === 'close-modal'){
     ui.modal = null;
-    renderModal();
+    if (ui.hasPendingRemoteUpdate){ ui.hasPendingRemoteUpdate = false; render(); }
+    else renderModal();
     return;
   }
-  if (action === 'admin-logout'){
-    adminLogout();
+  if (action === 'apply-pending-refresh'){
+    ui.hasPendingRemoteUpdate = false;
+    render();
     return;
   }
   if (action === 'retry-sync'){
-    // saveAndPublish() 每次都是拿「現在的 STATE」跟 firestoreMirror 重新
-    // 比對差異——上次存檔失敗時 firestoreMirror 沒有被更新（見該函式的
-    // catch 分支），所以這裡直接再呼叫一次，會自動抓出還沒真正寫進去的
-    // 那部分差異重試，不需要另外記錄「上次失敗的是什麼」。
-    saveAndPublish('已重新同步');
+    if (lastFailedRetry) lastFailedRetry();
+    else showToast('目前沒有待重試的項目');
     return;
   }
   if (action === 'google-logout'){
@@ -4324,7 +4448,8 @@ root.addEventListener('click', function(e){
     // 面板保持開啟，重新畫一次目前班別的名單，讓剛加入的學生變成「（已加入）」停用狀態、
     // 已勾選的重設成 0——方便老師接著選同班別或切換班別繼續加人，不用每次都重新展開面板。
     var classSel2 = addWrap.querySelector('.roster-picker-class');
-    if (classSel2 && classSel2.value) renderRosterPickerStudentList(addWrap, classSel2.value);
+    var searchEl2 = addWrap.querySelector('.roster-picker-search');
+    renderRosterPickerStudentList(addWrap, classSel2 ? classSel2.value : '', searchEl2 ? searchEl2.value : '');
     return;
   }
   if (action === 'club-picker-toggle-all'){
@@ -4356,7 +4481,8 @@ root.addEventListener('click', function(e){
     }).join('');
     cRecipientsList.insertAdjacentHTML('beforeend', cAddedHtml);
     var clubSel2 = cAddWrap.querySelector('.club-picker-club');
-    if (clubSel2 && clubSel2.value) renderClubPickerMemberList(cAddWrap, clubSel2.value);
+    var cSearchEl2 = cAddWrap.querySelector('.club-picker-search');
+    renderClubPickerMemberList(cAddWrap, clubSel2 ? clubSel2.value : '', cSearchEl2 ? cSearchEl2.value : '');
     return;
   }
   if (action === 'open-import'){
@@ -4424,68 +4550,102 @@ root.addEventListener('click', function(e){
   if (action === 'apply-teacher-fixes'){
     var checkedTeacherIds = {};
     root.querySelectorAll('.dq-teacher-check:checked').forEach(function(cb){ checkedTeacherIds[cb.dataset.id] = true; });
-    var teacherFixCount = 0;
+    var teacherFixRecs = [];
+    var nowIsoT = new Date().toISOString();
     scanTeacherMerges(ui.selectedYear).forEach(function(f){
       if (!checkedTeacherIds[f.id]) return;
       var rec = getRecord(f.id);
-      if (!rec || rec.teacher !== f.original) return; // 頁面渲染後資料若已被別處改動，保守略過，不覆蓋
+      if (!rec || rec.teacher !== f.original) return;
       rec.teacher = f.suggested;
-      teacherFixCount++;
+      rec.updatedAt = nowIsoT;
+      rec.updatedBy = currentUserEmail || '';
+      teacherFixRecs.push(rec);
     });
-    if (!teacherFixCount){ showToast('沒有勾選任何項目'); return; }
-    saveAndPublish('已套用 ' + teacherFixCount + ' 筆「負責老師」拆分建議');
+    if (!teacherFixRecs.length){ showToast('沒有勾選任何項目'); return; }
+    persistRecordsBatch(teacherFixRecs, '已套用 ' + teacherFixRecs.length + ' 筆「負責老師」拆分建議');
     return;
   }
   if (action === 'apply-date-fixes'){
     var checkedDateIds = {};
     root.querySelectorAll('.dq-date-check:checked').forEach(function(cb){ checkedDateIds[cb.dataset.id] = true; });
-    var dateFixCount = 0;
+    var dateFixRecs = [];
+    var nowIsoD = new Date().toISOString();
     scanDateFormats(ui.selectedYear).forEach(function(d){
       if (!d.suggested || !checkedDateIds[d.id]) return;
       var rec = getRecord(d.id);
-      if (!rec || rec.date !== d.original) return; // 同上，保守略過已被別處改動的記錄
+      if (!rec || rec.date !== d.original) return;
       rec.date = d.suggested;
-      dateFixCount++;
+      rec.updatedAt = nowIsoD;
+      rec.updatedBy = currentUserEmail || '';
+      dateFixRecs.push(rec);
     });
-    if (!dateFixCount){ showToast('沒有勾選任何項目'); return; }
-    saveAndPublish('已套用 ' + dateFixCount + ' 筆「比賽日期」格式修正');
+    if (!dateFixRecs.length){ showToast('沒有勾選任何項目'); return; }
+    persistRecordsBatch(dateFixRecs, '已套用 ' + dateFixRecs.length + ' 筆「比賽日期」格式修正');
+    return;
+  }
+  if (action === 'remove-admin-email'){
+    var rmEmail = (btn.dataset.email || '').trim().toLowerCase();
+    if (!rmEmail) return;
+    if (window.fbApi && window.fbApi.isCoreAdminEmail(rmEmail)){
+      showToast('核心管理員不可移除');
+      return;
+    }
+    STATE.adminEmails = (STATE.adminEmails || []).filter(function(e){ return String(e || '').toLowerCase() !== rmEmail; });
+    persistAdmins(STATE.adminEmails, '已移除管理員「' + rmEmail + '」');
+    return;
+  }
+  if (action === 'upgrade-roster-packs'){
+    var delChk = document.getElementById('pack-delete-legacy');
+    var deleteLegacy = !!(delChk && delChk.checked);
+    runSave(function(){
+      return window.fbApi.packAllRosters(STATE.studentRosters, STATE.clubRosters, currentUserEmail, deleteLegacy).then(function(res){
+        ui.rosterPackStatus.usingLegacyStudent = false;
+        ui.rosterPackStatus.usingLegacyClub = false;
+        if (deleteLegacy){
+          ui.rosterPackStatus.legacyStudentCount = 0;
+          ui.rosterPackStatus.legacyClubCount = 0;
+        }
+        return window.fbApi.loadRosters().then(function(fresh){
+          ui.rosterPackStatus.studentPackYears = fresh.studentPackYears;
+          ui.rosterPackStatus.clubPackYears = fresh.clubPackYears;
+          return res;
+        });
+      });
+    }, function(res){
+      return '已完成名單打包（學生 ' + res.packedStudentYears + ' 個學年、課外活動 ' + res.packedClubYears + ' 個學年' +
+        (res.deletedLegacy ? '，並清理 ' + res.deletedLegacy + ' 份舊散裝文件' : '') + '）';
+    }, { savingText: '正在打包名單並最佳化資料庫…' });
+    return;
+  }
+  if (action === 'cleanup-legacy-rosters'){
+    runSave(function(){
+      return window.fbApi.cleanupLegacyRosters();
+    }, function(res){
+      var total = (res.deletedStudent || 0) + (res.deletedClub || 0);
+      return total ? ('已清理 ' + total + ' 份舊散裝名單文件') : '檢查完畢，資料庫已無舊散裝名單殘留';
+    }, { savingText: '正在檢查並清理舊散裝文件…' });
     return;
   }
   if (action === 'remove-teacher'){
     var teacherName = btn.dataset.teacher;
     var teacherUseCount = STATE.records.filter(function(r){ return splitTeacherNames(r.teacher).indexOf(teacherName) !== -1; }).length;
     if (teacherUseCount){
-      // Removing from STATE.teachers never touches record.teacher itself
-      // (see teacherFieldHTML's "其他老師" fallback), so being "in use" is
-      // informational, not a reason to block the removal outright - just
-      // confirm first, since a name mistakenly removed is only one click
-      // away from being re-added via the settings-page form anyway.
       ui.modal = { type:'remove-teacher-confirm', name: teacherName, count: teacherUseCount };
       renderModal();
       return;
     }
     STATE.teachers = STATE.teachers.filter(function(t){ return t !== teacherName; });
-    saveAndPublish('已移除教師');
+    persistSettings('已移除教師');
     return;
   }
   if (action === 'confirm-remove-teacher'){
     var teacherName2 = btn.dataset.teacher;
     STATE.teachers = STATE.teachers.filter(function(t){ return t !== teacherName2; });
     ui.modal = null;
-    saveAndPublish('已移除教師');
+    persistSettings('已移除教師');
     return;
   }
   if (action === 'remove-subject'){
-    // 2026-09-09 修訂，回應「科目分類內無法移除科目」的回饋：原本只要有任何一筆記錄使用
-    // 這個科目就完全擋下移除（hard block）。但目前 10 個科目全部都至少有一筆記錄使用中
-    // （163 筆舊資料涵蓋所有科目），等於這個保護機制讓移除功能形同虛設，永遠無法移除任何
-    // 科目——這正是使用者回報的問題。移除科目本身**不會**去改動任何既有記錄的 `subject`
-    // 欄位，只是把這個名稱從「新增/編輯記錄」的科目選單中拿掉；既有記錄仍會照樣顯示、可以
-    // 編輯、被列入統計與 CSV 匯出（「按科目」列表分組本來就有針對這種情況的容錯，見
-    // `groupRecordsBy`；`subjectOptions` 也已改為即使選單中沒有這個科目，仍會把記錄目前的
-    // 科目值加進去並選中，避免編輯時被靜默改成別的科目）。因此仿照「移除教師」的做法，改為
-    // 軟性確認：有記錄使用中時先彈出提示視窗說明影響範圍，使用者確認後才真正移除；沒有任何
-    // 記錄使用的科目則維持原本的即時移除。
     var subj = btn.dataset.subject;
     var subjUseCount = STATE.records.filter(function(r){ return r.subject === subj; }).length;
     if (subjUseCount){
@@ -4494,22 +4654,17 @@ root.addEventListener('click', function(e){
       return;
     }
     STATE.subjects = STATE.subjects.filter(function(s){ return s !== subj; });
-    saveAndPublish('已移除科目');
+    persistSettings('已移除科目');
     return;
   }
   if (action === 'confirm-remove-subject'){
     var subj2 = btn.dataset.subject;
     STATE.subjects = STATE.subjects.filter(function(s){ return s !== subj2; });
     ui.modal = null;
-    saveAndPublish('已移除科目');
+    persistSettings('已移除科目');
     return;
   }
   if (action === 'rename-subject'){
-    // 2026-09-09 新增，回應「科目分類內無法為科目更名」的回饋：先前科目分類只支援新增／
-    // 移除，沒有重新命名功能（不像獎項編號的比賽/獎項那樣有獨立、與名稱無關的 id，科目本身
-    // 就是用來分類/篩選/統計的那個字串，改名需要連同所有既有記錄的 `record.subject` 一併
-    // 更新，否則舊記錄會變成「用著一個已經不存在於清單裡的科目名稱」，見 `confirm-rename-
-    // subject` 的實作）。
     var subj3 = btn.dataset.subject;
     ui.modal = { type:'rename-subject', subject: subj3 };
     renderModal();
@@ -4525,18 +4680,24 @@ root.addEventListener('click', function(e){
     var oldIdx = STATE.subjects.indexOf(oldSubj);
     var merged = existingIdx !== -1;
     if (merged){
-      // 輸入的新名稱剛好是另一個已存在的科目——當成「合併」處理：把舊科目底下的記錄全部
-      // 轉移過去，並把舊科目本身從清單移除，不會留下兩個代表同一件事、卻各自獨立的科目。
       if (oldIdx !== -1) STATE.subjects.splice(oldIdx, 1);
     } else if (oldIdx !== -1){
       STATE.subjects[oldIdx] = newSubj;
     }
-    var renameCount = 0;
-    STATE.records.forEach(function(r){ if (r.subject === oldSubj){ r.subject = newSubj; renameCount += 1; } });
+    var renamedRecs = [];
+    var nowIsoR = new Date().toISOString();
+    STATE.records.forEach(function(r){
+      if (r.subject === oldSubj){
+        r.subject = newSubj;
+        r.updatedAt = nowIsoR;
+        r.updatedBy = currentUserEmail || '';
+        renamedRecs.push(r);
+      }
+    });
     ui.modal = null;
     var renameMsg = (merged ? '已將「' + oldSubj + '」合併到「' + newSubj + '」' : '已將「' + oldSubj + '」重新命名為「' + newSubj + '」') +
-      (renameCount ? '，共更新 ' + renameCount + ' 筆記錄' : '');
-    saveAndPublish(renameMsg);
+      (renamedRecs.length ? '，共更新 ' + renamedRecs.length + ' 筆記錄' : '');
+    persistSettingsAndRecords(renamedRecs, renameMsg);
     return;
   }
   if (action === 'move-subject-up'){
@@ -4554,8 +4715,9 @@ root.addEventListener('click', function(e){
     if (clearYr === STATE.meta.currentSchoolYear){ showToast('無法清除目前使用中的學年，請先在「學年管理」設定其他學年為目前學年'); return; }
     var clearRecordCount = STATE.records.filter(function(r){ return r.schoolYear === clearYr; }).length;
     var clearRosterCount = STATE.studentRosters.filter(function(r){ return r.schoolYear === clearYr; }).length;
-    if (!clearRecordCount && !clearRosterCount){ showToast('「' + clearYr + '」目前沒有任何資料可以清除'); return; }
-    ui.modal = { type:'clear-year', year: clearYr, recordCount: clearRecordCount, rosterCount: clearRosterCount };
+    var clearClubCount = STATE.clubRosters.filter(function(r){ return r.schoolYear === clearYr; }).length;
+    if (!clearRecordCount && !clearRosterCount && !clearClubCount){ showToast('「' + clearYr + '」目前沒有任何資料可以清除'); return; }
+    ui.modal = { type:'clear-year', year: clearYr, recordCount: clearRecordCount, rosterCount: clearRosterCount, clubCount: clearClubCount };
     renderModal();
     return;
   }
@@ -4569,7 +4731,7 @@ root.addEventListener('click', function(e){
   }
   if (action === 'set-current-year'){
     STATE.meta.currentSchoolYear = btn.dataset.year;
-    saveAndPublish('已設定目前學年');
+    persistSettings('已設定目前學年');
     return;
   }
   if (action === 'remove-year'){
@@ -4579,7 +4741,11 @@ root.addEventListener('click', function(e){
     if (inUseYear){ showToast('「' + yr + '」仍有記錄使用中，無法移除'); return; }
     if (yr === STATE.meta.currentSchoolYear){ showToast('無法移除目前使用中的學年，請先設定其他學年為目前學年'); return; }
     STATE.schoolYears = STATE.schoolYears.filter(function(y){ return y !== yr; });
-    saveAndPublish('已移除學年');
+    persistSettings('已移除學年');
+    return;
+  }
+  if (action === 'export-xlsx'){
+    exportXLSX();
     return;
   }
   if (action === 'export-csv'){
@@ -4631,7 +4797,7 @@ root.addEventListener('click', function(e){
     ui.modal = null;
     var syncMsg = '已同步「' + syncYear + '」名單：新增 ' + syncAdded + ' 位、更新 ' + syncUpdated + ' 位' +
       (removedCount ? '、移除 ' + removedCount + ' 位（不在此次檔案內）' : '');
-    saveAndPublish(syncMsg);
+    persistStudentRosterYear(syncYear, syncMsg);
     return;
   }
   if (action === 'confirm-roster-import'){
@@ -4646,7 +4812,7 @@ root.addEventListener('click', function(e){
     ui.modal = null;
     var riMsg = '已匯入「' + riYear + '」名單：新增 ' + riAdded + ' 位' + (riUpdated ? '、更新 ' + riUpdated + ' 位' : '') +
       (riSkipped ? '（' + riSkipped + ' 列缺少學生編號或姓名，已略過）' : '');
-    saveAndPublish(riMsg);
+    persistStudentRosterYear(riYear, riMsg);
     return;
   }
   if (action === 'download-roster-template'){
@@ -4664,7 +4830,7 @@ root.addEventListener('click', function(e){
     tiNames.forEach(function(n){ STATE.teachers.push(n); });
     STATE.teachers.sort(function(a,b){ return a.localeCompare(b, 'zh-Hant'); });
     ui.modal = null;
-    saveAndPublish('已匯入教師名單：新增 ' + tiNames.length + ' 位' + (tiSkipped ? '（' + tiSkipped + ' 位已經在名單內，已略過）' : ''));
+    persistSettings('已匯入教師名單：新增 ' + tiNames.length + ' 位' + (tiSkipped ? '（' + tiSkipped + ' 位已經在名單內，已略過）' : ''));
     return;
   }
   if (action === 'download-teacher-template'){
@@ -4695,7 +4861,7 @@ root.addEventListener('click', function(e){
     }
     var ciSkipped = ui.modal.skipped;
     ui.modal = null;
-    saveAndPublish('已匯入「' + ciYear + '」課外活動名單：新增 ' + ciAdded + ' 筆' +
+    persistClubRosterYear(ciYear, '已匯入「' + ciYear + '」課外活動名單：新增 ' + ciAdded + ' 筆' +
       (ciRemoved ? '、移除 ' + ciRemoved + ' 筆（不在此次檔案內的活動已退出成員）' : '') +
       (ciSkipped ? '（' + ciSkipped + ' 列已略過）' : ''));
     return;
@@ -4754,7 +4920,9 @@ root.addEventListener('click', function(e){
   }
   if (action === 'confirm-bulk-import'){
     if (!ui.modal || ui.modal.type !== 'bulk-import-preview') return;
-    var biCreated = 0, biFlagged = 0;
+    syncSeqCounters(STATE);
+    var biCreatedRecs = [], biFlagged = 0;
+    var nowIsoB = new Date().toISOString();
     ui.modal.records.forEach(function(r){
       var needsReview = false, reviewNoteParts = [];
       var subject = r.subject;
@@ -4767,12 +4935,11 @@ root.addEventListener('click', function(e){
         return { id: uid('a'), seq: awardSeq, name: a.name, type: a.type, item: a.item, recipients: a.recipients };
       });
       var newRecYear = r.schoolYear || STATE.meta.currentSchoolYear;
-      // 批次匯入直接寫入 STATE.records，不經過 commitRecordFromForm，所以
-      // 這裡要自己呼叫一次 attachStudentNos（見該函式說明），否則批次匯入
-      // 進來的得獎人會漏掉 studentNo 比對。
       attachStudentNos(newAwards, newRecYear);
       var newRec = {
-        id: uid('r'), seq: STATE.nextSeq, source:'import', createdAt: new Date().toISOString(),
+        id: uid('r'), seq: STATE.nextSeq, source:'import',
+        createdAt: nowIsoB, createdBy: currentUserEmail || '',
+        updatedAt: nowIsoB, updatedBy: currentUserEmail || '',
         needsReview: needsReview, reviewNote: reviewNoteParts.join('；'),
         schoolYear: newRecYear,
         subject: subject, event: r.event || '', organizer: r.organizer || '',
@@ -4780,11 +4947,11 @@ root.addEventListener('click', function(e){
       };
       STATE.nextSeq += 1;
       STATE.records.push(newRec);
-      biCreated++;
+      biCreatedRecs.push(newRec);
       if (needsReview) biFlagged++;
     });
     ui.modal = null;
-    saveAndPublish('已批次匯入 ' + biCreated + ' 筆活動記錄' + (biFlagged ? '（' + biFlagged + ' 筆資料不完整，已標記為待確認）' : ''));
+    persistRecordsBatch(biCreatedRecs, '已批次匯入 ' + biCreatedRecs.length + ' 筆活動記錄' + (biFlagged ? '（' + biFlagged + ' 筆資料不完整，已標記為待確認）' : ''));
     return;
   }
 }, false);
@@ -4795,6 +4962,25 @@ root.addEventListener('submit', function(e){
     commitRecordFromForm(e.target);
     return;
   }
+  if (e.target && e.target.id === 'add-admin-email-form'){
+    e.preventDefault();
+    var aeInput = document.getElementById('new-admin-email');
+    var ae = (aeInput ? aeInput.value : '').trim().toLowerCase();
+    if (!ae) return;
+    if (!window.fbApi || !window.fbApi.isAllowedEmail(ae)){
+      showToast('請輸入有效的本校教師電郵（@lwcps.edu.hk，不可為學生帳號）', 4600, 'error');
+      return;
+    }
+    var curAdmins = (STATE.adminEmails || []).slice();
+    if (window.fbApi.isAdminEmail(ae, curAdmins)){
+      showToast('此電郵已經在管理員名單內');
+      return;
+    }
+    curAdmins.push(ae);
+    STATE.adminEmails = curAdmins;
+    persistAdmins(STATE.adminEmails, '已新增管理員「' + ae + '」');
+    return;
+  }
   if (e.target && e.target.id === 'add-teacher-form'){
     e.preventDefault();
     var tinput = document.getElementById('new-teacher-name');
@@ -4803,7 +4989,7 @@ root.addEventListener('submit', function(e){
     if (STATE.teachers.indexOf(tname) !== -1){ showToast('這位教師已經在名單內'); return; }
     STATE.teachers.push(tname);
     STATE.teachers.sort(function(a,b){ return a.localeCompare(b, 'zh-Hant'); });
-    saveAndPublish('已新增教師');
+    persistSettings('已新增教師');
     return;
   }
   if (e.target && e.target.id === 'add-subject-form'){
@@ -4813,7 +4999,7 @@ root.addEventListener('submit', function(e){
     if (!name) return;
     if (STATE.subjects.indexOf(name) !== -1){ showToast('這個科目已經存在'); return; }
     STATE.subjects.push(name);
-    saveAndPublish('已新增科目');
+    persistSettings('已新增科目');
     return;
   }
   if (e.target && e.target.id === 'add-year-form'){
@@ -4823,13 +5009,7 @@ root.addEventListener('submit', function(e){
     if (!yname) return;
     if (STATE.schoolYears.indexOf(yname) !== -1){ showToast('這個學年已經存在'); return; }
     STATE.schoolYears.push(yname);
-    saveAndPublish('已新增學年');
-    return;
-  }
-  if (e.target && e.target.id === 'login-form'){
-    e.preventDefault();
-    var pwInput = document.getElementById('login-password');
-    attemptLogin(pwInput ? pwInput.value : '');
+    persistSettings('已新增學年');
     return;
   }
   if (e.target && e.target.id === 'add-roster-form'){
@@ -5017,8 +5197,17 @@ root.addEventListener('change', function(e){
   }
   if (e.target && e.target.id === 'roster-year-select'){
     ui.rosterYear = e.target.value;
-    ui.rosterPage = 1; // 換學年後名單內容完全不同，頁碼歸零重新開始
+    ui.rosterPage = 1;
+    ui.rosterSearch = '';
+    ui.rosterClassFilter = '';
     render();
+    return;
+  }
+  if (e.target && e.target.id === 'roster-table-class-filter'){
+    ui.rosterClassFilter = e.target.value;
+    ui.rosterPage = 1;
+    var rtBox = document.getElementById('roster-table-box');
+    if (rtBox) rtBox.innerHTML = renderRosterTableBody();
     return;
   }
   if (e.target && e.target.id === 'roster-import-file-input'){
@@ -5064,6 +5253,13 @@ var onClubRosterFilter = debounce(function(e){
   if (box) box.innerHTML = renderClubRosterTableBody();
 }, 180);
 
+var onRosterTableSearch = debounce(function(e){
+  ui.rosterSearch = e.target.value;
+  ui.rosterPage = 1;
+  var box = document.getElementById('roster-table-box');
+  if (box) box.innerHTML = renderRosterTableBody();
+}, 180);
+
 root.addEventListener('input', function(e){
   if (e.target && e.target.id === 'list-search'){
     onListSearch(e);
@@ -5073,6 +5269,25 @@ root.addEventListener('input', function(e){
   }
   if (e.target && e.target.id === 'club-roster-filter'){
     onClubRosterFilter(e);
+  }
+  if (e.target && e.target.id === 'roster-table-search'){
+    onRosterTableSearch(e);
+  }
+  if (e.target && e.target.classList && e.target.classList.contains('roster-picker-search')){
+    var rpWrap2 = e.target.closest('.ms-dropdown');
+    if (rpWrap2){
+      var rpClsSel = rpWrap2.querySelector('.roster-picker-class');
+      renderRosterPickerStudentList(rpWrap2, rpClsSel ? rpClsSel.value : '', e.target.value);
+    }
+    return;
+  }
+  if (e.target && e.target.classList && e.target.classList.contains('club-picker-search')){
+    var cpWrap2 = e.target.closest('.ms-dropdown');
+    if (cpWrap2){
+      var cpClubSel = cpWrap2.querySelector('.club-picker-club');
+      renderClubPickerMemberList(cpWrap2, cpClubSel ? cpClubSel.value : '', e.target.value);
+    }
+    return;
   }
   if (e.target && e.target.classList && e.target.classList.contains('ms-search')){
     var q = e.target.value.trim();
@@ -5086,19 +5301,13 @@ root.addEventListener('input', function(e){
 }, false);
 
 /* ============================================================
-   Init — 2026-09-21 GitHub + Firebase 版本
-   ------------------------------------------------------------
-   原本（Claude Artifact 版本）STATE 在檔案一開頭就同步讀好了，這裡只需要立刻
-   render() 一次、再非同步確認一下有沒有寫入權限。Firebase 版本的 STATE 要等
-   Google 登入 + Firestore 四個來源的資料都到齊才存在，所以在那之前先顯示
-   登入畫面／載入中畫面（直接寫 root.innerHTML，不透過 render()，因為 render()
-   內部的 renderShell() 假設 STATE 已經是完整資料，STATE 還是 null 時呼叫會出錯）。
+   Init — Firebase Bootstrap + 防洗白背景同步
    ============================================================ */
 
 var currentUserEmail = '';
 var appStarted = false;
-var loadedFlags = { records:false, studentRosters:false, clubRosters:false, settings:false };
-var pendingData = { records:[], studentRosters:[], clubRosters:[], settings:null };
+var loadedFlags = { records:false, rosters:false, settings:false, admins:false };
+var pendingData = { records:[], studentRosters:[], clubRosters:[], settings:null, adminEmails:[] };
 var stopListening = null;
 
 function renderGateScreen(innerHtml){
@@ -5110,6 +5319,7 @@ function renderGateScreen(innerHtml){
 
 function renderLoadingGate(msg){
   renderGateScreen(
+    '<img src="icon.png" alt="" style="width:52px;height:52px;object-fit:contain;margin:0 auto" onerror="this.style.display=\'none\'">' +
     '<h2 style="margin-bottom:6px">學生獲獎紀錄系統</h2>' +
     '<div class="hint">' + esc(msg || '載入資料中…') + '</div>'
   );
@@ -5118,9 +5328,10 @@ function renderLoadingGate(msg){
 function renderLoginGate(errorMsg){
   var domain = (window.fbApi && window.fbApi.ALLOWED_DOMAIN) || 'lwcps.edu.hk';
   renderGateScreen(
+    '<img src="icon.png" alt="" style="width:52px;height:52px;object-fit:contain;margin:0 auto" onerror="this.style.display=\'none\'">' +
     '<h2 style="margin-bottom:6px">學生獲獎紀錄系統</h2>' +
-    '<div class="hint" style="margin-bottom:16px">請使用 @' + esc(domain) + ' 的 Google 帳號登入</div>' +
-    (errorMsg ? '<div class="banner banner-warn" style="margin-bottom:12px">' + esc(errorMsg) + '</div>' : '') +
+    '<div class="hint" style="margin-bottom:16px">請使用教師 @' + esc(domain) + ' Google 帳號登入（學生帳號不適用）</div>' +
+    (errorMsg ? '<div class="banner banner-warn" style="margin-bottom:12px;text-align:left">' + esc(errorMsg) + '</div>' : '') +
     '<button class="btn btn-primary" type="button" id="google-signin-btn" style="width:100%">使用 Google 帳號登入</button>'
   );
   var btn = document.getElementById('google-signin-btn');
@@ -5132,11 +5343,36 @@ function renderLoginGate(errorMsg){
   });
 }
 
-// 把四個 Firestore 來源組回 STATE 的形狀，交給 migrateState() 做一次完整的防呆/
-// 搬移處理（見該函式上方註解）——只在「第一次全部到齊」時跑這一次。
+// 判斷目前畫面是否正處於使用者編輯／互動中：若是，遠端同步不應強制整頁重繪，
+// 避免其他老師存檔瞬間把正在填寫的表單或開啟中的彈窗洗白。
+function isUserActivelyEditing(){
+  if (ui.view === 'add') return true;
+  if (ui.modal) return true;
+  var active = document.activeElement;
+  if (active && root.contains(active)){
+    var tagName = (active.tagName || '').toUpperCase();
+    if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') return true;
+  }
+  return false;
+}
+
+function safeRenderAfterRemoteSync(){
+  if (!appStarted) return;
+  if (isUserActivelyEditing()){
+    ui.hasPendingRemoteUpdate = true;
+    var banner = document.getElementById('remote-update-banner');
+    if (banner) banner.hidden = false;
+    var countPill = document.getElementById('nav-list-count');
+    if (countPill && STATE) countPill.textContent = String(recordsForYear(ui.selectedYear).length);
+    return;
+  }
+  ui.hasPendingRemoteUpdate = false;
+  render();
+}
+
 function maybeStartApp(){
   if (appStarted) return;
-  if (!loadedFlags.records || !loadedFlags.studentRosters || !loadedFlags.clubRosters || !loadedFlags.settings) return;
+  if (!loadedFlags.records || !loadedFlags.rosters || !loadedFlags.settings || !loadedFlags.admins) return;
   appStarted = true;
   var settings = pendingData.settings || {};
   var rawState = {
@@ -5146,13 +5382,12 @@ function maybeStartApp(){
     teachers: settings.teachers || [],
     records: pendingData.records,
     studentRosters: pendingData.studentRosters,
-    clubRosters: pendingData.clubRosters
+    clubRosters: pendingData.clubRosters,
+    adminEmails: pendingData.adminEmails || []
   };
   STATE = migrateState(rawState);
-  firestoreMirror = stateToMirrorShape(STATE);
-  // 優先使用重新整理前記得的學年（見 setSelectedYear 上方註解），但要先確認
-  // 那個學年目前仍然存在於學年列表中（避免記住一個已經被刪除的學年），
-  // 不存在／沒記住過，才退回真正的「目前學年」。
+  STATE.adminEmails = pendingData.adminEmails || [];
+  refreshAdminMode();
   var rememberedYear = safeSessionGet('awardsSelectedYear');
   ui.selectedYear = (rememberedYear && STATE.schoolYears.indexOf(rememberedYear) !== -1)
     ? rememberedYear
@@ -5160,38 +5395,36 @@ function maybeStartApp(){
   render();
 }
 
-// 之後每次某個集合有變動（不論是自己存檔、還是別人存檔同步回來的），走這裡輕量
-// 更新 STATE 對應的欄位即可，不重跑 migrateState()（原因見該函式上方註解）。
-function mergeCollection(key, arr){
-  // 2026-09-28 新增的診斷紀錄（回應「新增/匯入獎項後記錄仍然會消失」持續
-  // 回報）：這次修正了兩個判斷最可能的根因（見 saveAndPublish 與 Firebase
-  // bootstrap 段落的說明），但因為這個沙盒環境連不到真正的 Firestore
-  // 伺服器、無法實地驗證，先加上這段 console.log，讓管理員或老師如果
-  // 又遇到同樣狀況，可以打開瀏覽器開發者工具（F12）→ Console，看到每次
-  // 「records」集合真正從 Firestore 收到的筆數變化，把訊息截圖回報，
-  // 之後才能更快定位到底是哪個環節出的問題，而不用再靠猜測。
-  if (key === 'records' && appStarted && STATE && Array.isArray(STATE.records)){
-    var beforeCount = STATE.records.length, afterCount = arr.length;
-    if (afterCount < beforeCount){
-      console.warn('[awards-sync] records 筆數減少：' + beforeCount + ' → ' + afterCount + '（若非你自己剛刪除記錄，請截圖這則訊息回報）', { before: STATE.records.map(function(r){ return r.id; }), after: arr.map(function(r){ return r.id; }) });
-    } else {
-      console.log('[awards-sync] records 已同步，筆數：' + beforeCount + ' → ' + afterCount);
-    }
-  }
-  pendingData[key] = arr;
-  loadedFlags[key] = true;
+function mergeRecords(arr){
+  pendingData.records = arr;
+  loadedFlags.records = true;
   if (!appStarted){ maybeStartApp(); return; }
-  if (key === 'studentRosters'){
-    arr = arr.map(function(r){
-      if (r.studentNo === undefined) r.studentNo = '';
-      if (r.gender === undefined) r.gender = '';
-      if (r.dob === undefined) r.dob = '';
-      return r;
-    });
-  }
-  STATE[key] = arr;
-  firestoreMirror = stateToMirrorShape(STATE);
-  render();
+  STATE.records = arr;
+  syncSeqCounters(STATE);
+  safeRenderAfterRemoteSync();
+}
+
+function mergeRosters(rosterRes){
+  pendingData.studentRosters = (rosterRes.studentRosters || []).map(function(r){
+    if (r.studentNo === undefined) r.studentNo = '';
+    if (r.gender === undefined) r.gender = '';
+    if (r.dob === undefined) r.dob = '';
+    return r;
+  });
+  pendingData.clubRosters = rosterRes.clubRosters || [];
+  ui.rosterPackStatus = {
+    usingLegacyStudent: !!rosterRes.usingLegacyStudent,
+    usingLegacyClub: !!rosterRes.usingLegacyClub,
+    legacyStudentCount: rosterRes.legacyStudentCount || 0,
+    legacyClubCount: rosterRes.legacyClubCount || 0,
+    studentPackYears: rosterRes.studentPackYears || [],
+    clubPackYears: rosterRes.clubPackYears || []
+  };
+  loadedFlags.rosters = true;
+  if (!appStarted){ maybeStartApp(); return; }
+  STATE.studentRosters = pendingData.studentRosters;
+  STATE.clubRosters = pendingData.clubRosters;
+  safeRenderAfterRemoteSync();
 }
 
 function mergeSettings(settingsObj){
@@ -5204,8 +5437,16 @@ function mergeSettings(settingsObj){
   if (Array.isArray(s.schoolYears)) STATE.schoolYears = s.schoolYears;
   if (Array.isArray(s.subjects)) STATE.subjects = s.subjects;
   if (Array.isArray(s.teachers)) STATE.teachers = s.teachers.slice().sort(function(a,b){ return a.localeCompare(b,'zh-Hant'); });
-  firestoreMirror = stateToMirrorShape(STATE);
-  render();
+  safeRenderAfterRemoteSync();
+}
+
+function mergeAdmins(emails){
+  pendingData.adminEmails = Array.isArray(emails) ? emails : [];
+  loadedFlags.admins = true;
+  if (!appStarted){ maybeStartApp(); return; }
+  STATE.adminEmails = pendingData.adminEmails;
+  refreshAdminMode();
+  safeRenderAfterRemoteSync();
 }
 
 renderLoadingGate('初始化中…');
@@ -5213,41 +5454,28 @@ renderLoadingGate('初始化中…');
 if (!window.fbApi){
   renderGateScreen('<h2 style="margin-bottom:6px">設定錯誤</h2><div class="hint">找不到 Firebase 設定（firebase-config.js 未正確載入），請聯絡系統管理員。</div>');
 } else {
-  window.fbApi.onAuthChange(function(user){
+  window.fbApi.onAuthChange(function(user, blockedMsg){
     if (!user){
       appStarted = false;
       STATE = null;
-      firestoreMirror = null;
-      loadedFlags = { records:false, studentRosters:false, clubRosters:false, settings:false };
+      currentUserEmail = '';
+      ui.adminMode = false;
+      ui.hasPendingRemoteUpdate = false;
+      loadedFlags = { records:false, rosters:false, settings:false, admins:false };
       if (stopListening){ stopListening(); stopListening = null; }
-      renderLoginGate();
+      renderLoginGate(blockedMsg || '');
       return;
     }
-    // 2026-09-28 修正（回應「新增/匯入獎項後記錄仍然會消失」持續回報）：
-    // Firebase 的 onAuthStateChanged 不保證只在「真正登入/登出」時才觸發——
-    // 背景 token 自動更新（ID token 預設每小時左右會自動換發一次）、分頁
-    // 重新取得焦點、網路重新連線等情況，都可能讓它帶著「同一位」使用者
-    // 再次觸發一次。原本的程式碼每次收到非空的 user 都無條件重新呼叫
-    // startListening() 建立一整組全新的 onSnapshot 監聽器，卻沒有先關掉
-    // 舊的（也沒有檢查是不是同一位使用者）——舊的四個監聽器並不會消失，
-    // 會一直疊加下去。這代表：(1) 同一筆資料異動之後可能被好幾組獨立的
-    // 監聽器各自回呼一次 mergeCollection／mergeSettings，(2) 每一組監聽器
-    // 各自有獨立的本地快取／網路狀態，疊加多組之後，在分頁背景很久、網路
-    // 一度斷線重連等情況下，較舊的一組理論上可能短暫回報跟最新狀態不一致
-    // 的快照、覆蓋掉 STATE——這很可能是「儲存明明成功、畫面上卻不定時
-    // 恢復成新增前的舊資料，看起來像剛新增的獎項憑空消失」的根本原因之一。
-    // 修正：先確認「是不是同一位使用者、而且監聽器目前確實還在運作中」，
-    // 是的話直接略過，不重新訂閱；只有真正換了使用者、或這是第一次登入，
-    // 才關掉舊監聽器（若有）並重新建立一組新的。
-    if (stopListening && currentUserEmail === (user.email || '')) return;
+    var email = (user.email || '').trim().toLowerCase();
+    if (stopListening && currentUserEmail === email) return;
     if (stopListening){ stopListening(); stopListening = null; }
-    currentUserEmail = user.email || '';
+    currentUserEmail = email;
     renderLoadingGate('載入資料中…');
-    stopListening = window.fbApi.startListening({
-      records: function(arr){ mergeCollection('records', arr); },
-      studentRosters: function(arr){ mergeCollection('studentRosters', arr); },
-      clubRosters: function(arr){ mergeCollection('clubRosters', arr); },
-      settings: function(obj){ mergeSettings(obj); },
+    stopListening = window.fbApi.startSession({
+      records: mergeRecords,
+      rosters: mergeRosters,
+      settings: mergeSettings,
+      admins: mergeAdmins,
       error: function(err){
         console.error('[firebase] 同步失敗', err);
         showToast('資料同步發生問題：' + (err && err.message ? err.message : '未知錯誤'), 5200, 'error');
