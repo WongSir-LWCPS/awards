@@ -23,11 +23,11 @@
   - 核心管理員 `wywong@lwcps.edu.hk` 已設於 `firestore.rules`，登入後自動獲得管理員權限（無須輸入額外密碼）。
   - 核心管理員可在「設定與匯出」頁面的**「管理員電郵名單」**中，隨時新增或移除其他教師管理員電郵。
 
-## 更新與升級步驟（已上線專案適用）
+## 更新與部署步驟
 
-1. **發佈新版安全規則（必須先做）**：
-   到 Firebase Console →「Firestore Database」→「規則」分頁 → 貼上本資料夾最新版 `firestore.rules` 的完整內容 → 按「發佈」。
+1. **發佈安全規則**：
+   到 Firebase Console →「Firestore Database」→「規則」分頁 → 貼上本資料夾最新版 `firestore.rules` 的完整內容 → 按「發佈」（或使用 Firebase CLI 部署）。
 2. **推送前端檔案到 GitHub**：
    將 `index.html`、`app.js`、`style.css`、`firebase-init.js`、`firebase-config.js`（以及 `.gitignore`）推送至 GitHub（**確認沒有包含 `seed-data.json` 與 `migrate.html`**）。
-3. **一鍵升級名單為省配額打包格式**：
-   以 `wywong@lwcps.edu.hk` 登入網頁 → 進入「設定與匯出」→ 在「資料庫配額優化（名單打包）」卡片中點擊**「一鍵升級名單為省配額打包格式」**（預設勾選同步清除舊散裝文件）。完成後每次載入網頁的 Firestore 讀取次數將由約 2,200 次驟降至約 170 次（節省逾 90% 免費額度）。
+3. **名單配額機制**：
+   學生名單與課外活動名單均自動採用「按學年打包」格式（每學年僅 1 份文件）讀寫，節省逾 90% Firestore 讀取配額。

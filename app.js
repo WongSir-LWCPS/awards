@@ -3887,26 +3887,6 @@ function renderAdminEmailsSection(){
   );
 }
 
-function renderRosterPackSection(){
-  var st = ui.rosterPackStatus || {};
-  var needsUpgrade = !!(st.usingLegacyStudent || st.usingLegacyClub);
-  var statusBanner = needsUpgrade
-    ? '<div class="banner banner-warn">偵測到目前資料庫仍使用舊版「逐筆散裝」名單格式（學生名單 ' + (st.legacyStudentCount || 0) + ' 份文件、課外活動名單 ' + (st.legacyClubCount || 0) + ' 份文件），每次開啟網頁會消耗超過 2,000 次 Firestore 讀取配額。建議立即按下方按鈕一鍵升級為「按學年打包」格式，讀取量可節省超過 90%！</div>'
-    : '<div class="banner banner-info">已完成優化：學生名單（' + (st.studentPackYears || []).length + ' 個學年打包）與課外活動名單（' + (st.clubPackYears || []).length + ' 個學年打包）均採用按學年打包格式，大幅節省 Firebase 每日讀取配額。</div>';
-  return (
-    '<div class="card card-pad stack">' +
-      '<div class="section-title">資料庫配額優化（名單打包）</div>' +
-      statusBanner +
-      '<div class="row wrap" style="align-items:center;gap:10px">' +
-        (needsUpgrade
-          ? '<label class="check-inline"><input type="checkbox" id="pack-delete-legacy" checked> 打包完成後一併清除舊散裝文件</label>' +
-            '<button type="button" class="btn btn-primary btn-sm" data-action="upgrade-roster-packs" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>一鍵升級名單為省配額打包格式</button>'
-          : '<button type="button" class="btn btn-sm" data-action="cleanup-legacy-rosters" data-save-btn="1"' + (ui.saving ? ' disabled' : '') + '>檢查並清理舊散裝名單殘留</button>') +
-      '</div>' +
-    '</div>'
-  );
-}
-
 function renderSettingsView(){
   var subjectRowsHtml = STATE.subjects.map(function(s, i){
     return '<div class="row" style="align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--color-border)">' +
@@ -3934,8 +3914,6 @@ function renderSettingsView(){
     '<div class="stack">' +
 
       renderAdminEmailsSection() +
-
-      renderRosterPackSection() +
 
       '<div class="card card-pad stack">' +
         '<div class="section-title">學年管理' + hintIcon('新增記錄時預設使用「目前」學年；仍有記錄使用中的學年無法移除。') + '</div>' +
@@ -4589,38 +4567,6 @@ root.addEventListener('click', function(e){
     }
     STATE.adminEmails = (STATE.adminEmails || []).filter(function(e){ return String(e || '').toLowerCase() !== rmEmail; });
     persistAdmins(STATE.adminEmails, '已移除管理員「' + rmEmail + '」');
-    return;
-  }
-  if (action === 'upgrade-roster-packs'){
-    var delChk = document.getElementById('pack-delete-legacy');
-    var deleteLegacy = !!(delChk && delChk.checked);
-    runSave(function(){
-      return window.fbApi.packAllRosters(STATE.studentRosters, STATE.clubRosters, currentUserEmail, deleteLegacy).then(function(res){
-        ui.rosterPackStatus.usingLegacyStudent = false;
-        ui.rosterPackStatus.usingLegacyClub = false;
-        if (deleteLegacy){
-          ui.rosterPackStatus.legacyStudentCount = 0;
-          ui.rosterPackStatus.legacyClubCount = 0;
-        }
-        return window.fbApi.loadRosters().then(function(fresh){
-          ui.rosterPackStatus.studentPackYears = fresh.studentPackYears;
-          ui.rosterPackStatus.clubPackYears = fresh.clubPackYears;
-          return res;
-        });
-      });
-    }, function(res){
-      return '已完成名單打包（學生 ' + res.packedStudentYears + ' 個學年、課外活動 ' + res.packedClubYears + ' 個學年' +
-        (res.deletedLegacy ? '，並清理 ' + res.deletedLegacy + ' 份舊散裝文件' : '') + '）';
-    }, { savingText: '正在打包名單並最佳化資料庫…' });
-    return;
-  }
-  if (action === 'cleanup-legacy-rosters'){
-    runSave(function(){
-      return window.fbApi.cleanupLegacyRosters();
-    }, function(res){
-      var total = (res.deletedStudent || 0) + (res.deletedClub || 0);
-      return total ? ('已清理 ' + total + ' 份舊散裝名單文件') : '檢查完畢，資料庫已無舊散裝名單殘留';
-    }, { savingText: '正在檢查並清理舊散裝文件…' });
     return;
   }
   if (action === 'remove-teacher'){
